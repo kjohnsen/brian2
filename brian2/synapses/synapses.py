@@ -2044,6 +2044,13 @@ class Synapses(Group):
 
             if isinstance(codeobj, CppyyCodeObject):
                 self._update_synapse_numbers(old_num_synapses)
+            else:
+                # Generated templates resize/count N_incoming/N_outgoing
+                # in C++ code; sync the Python-side sizes to the actual
+                # arrays (var.size is used by _full_state/restore, get_len).
+                for _name in ("N_incoming", "N_outgoing"):
+                    _var = self.variables[_name]
+                    _var.size = len(_var.get_value())
 
     def _expression_index_dependence(self, expr, namespace, additional_indices=None):
         """
@@ -2278,6 +2285,13 @@ class Synapses(Group):
 
             if isinstance(codeobj, CppyyCodeObject):
                 self._update_synapse_numbers(old_num_synapses)
+            else:
+                # Generated templates resize/count N_incoming/N_outgoing
+                # in C++ code; sync the Python-side sizes to the actual
+                # arrays (var.size is used by _full_state/restore, get_len).
+                for _name in ("N_incoming", "N_outgoing"):
+                    _var = self.variables[_name]
+                    _var.size = len(_var.get_value())
 
     def _precheck_generator_index(
         self, parsed, over_presynaptic, skip_if_invalid, namespace
