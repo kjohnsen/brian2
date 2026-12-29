@@ -471,6 +471,32 @@ slot building: `"0"` -> scalar slot, named index -> `index_slot`,
 were missing (implemented as ids 22-24, exprel with scipy/Brian2
 semantics). Parity suite remains 26/26.
 
+## Bytecode JIT removed (VM retained)
+
+The bytecode Cranelift JIT (`compile_jit_program` + the abstract
+interpreter `simulate`) is deleted: -818/+68 lines in
+`rust/src/lib.rs`. The typed IR is now the only JIT path; the VM
+is the sole fallback for IR-declined programs and for
+`BRIAN_RUST_NO_IR=1`. Shared `Translator` helpers (load/store,
+binop/cmp/select/call) stay for the IR emitter; bytecode-only
+helpers (`simulate`, `SimEntry`, `sim_enqueue`, `ty_of_value`,
+`call_result_ty`, `slot_static_ty`, Translator `p_len`/`stack`)
+went with it. Parallel execution was rewired from the bytecode
+vector JIT onto the IR vector kernel (`vector_parallel_ok` now
+requires `ir_vector`; `prog_parallel_ok` still guards
+rand-bearing programs), and the vec2 odd tail uses the IR scalar
+kernel.
+
+Verified after removal: parity 26/26 in normal, parallel,
+`BRIAN_RUST_NO_VEC2=1`, and VM-only modes; at N=100000 all four
+tiers produce identical spike trains, and parallel runs 1.9x
+faster than serial (1.008s -> 0.529s for 200ms). Full soak
+re-run under `target="rust"`: identical to the pre-removal
+result (all pass except expected test_GSL x18 and pre-existing
+`test_clear_cache`). The Python builder still dual-emits
+bytecode because the VM consumes it; if a future cleanup drops
+the VM too, the builder collapses to IR-only emission.
+
 ## Build and run
 
 ```sh

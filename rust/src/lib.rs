@@ -16,7 +16,7 @@ use cranelift::settings::Configurable as _;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift::ir::condcodes::{FloatCC, IntCC};
 use cranelift::ir::types as ctypes;
-use cranelift::ir::{AbiParam, Block, BlockArg, FuncRef, MemFlags, Signature, Type, UserFuncName};
+use cranelift::ir::{AbiParam, BlockArg, FuncRef, MemFlags, Signature, Type, UserFuncName};
 use cranelift::ir::Value as IrValue;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module as _, default_libcall_names};
@@ -292,12 +292,6 @@ struct RandState {
     owners: Vec<Py<PyAny>>,
 }
 
-#[allow(dead_code)] // `module` is kept alive so the code stays mapped
-struct JitCompiled {
-    module: JITModule,
-    func_addr: usize,
-}
-
 #[pyclass(unsendable)]
 struct Program {
     scalar_prog: Vec<Instr>,
@@ -311,18 +305,13 @@ struct Program {
     temp_types: Vec<Option<Ty>>,
     domain_spec: DomainSpec,
     mat_dtypes: Vec<Option<DType>>,
-    jit_scalar: Option<JitCompiled>,
-    jit_vector: Option<JitCompiled>,
-    // Optional F64X2/I64X2 vectorized version of the vector program
-    // (range domains only); see compile_jit_program's `vec2` mode.
-    jit_vector2: Option<JitCompiled>,
     // Typed-IR (SSA) entry points from the shared thread-local
     // JITModule (never freed), when the Python builder dual-emitted
-    // IR and translation succeeded.
+    // IR and translation succeeded. The bytecode JIT was removed;
+    // the VM (scalar_prog/vector_prog) is the only fallback.
     ir_scalar: Option<usize>,
     ir_vector: Option<usize>,
-    // F64X2 version of the IR vector program; preferred over the
-    // bytecode vec2 kernel (`jit_vector2`) when present.
+    // F64X2 version of the IR vector program (range domains only).
     ir_vector2: Option<usize>,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
@@ -1025,7 +1014,6 @@ fn compile_ir_program(
             vec2,
             frefs: &frefs,
             mat_dtypes,
-            p_len: params[0],
             p_slot_ptrs: params[1],
             p_ftemps: params[2],
             p_itemps: params[3],
@@ -1035,7 +1023,6 @@ fn compile_ir_program(
             p_offset: params[7],
             slot_ptr_vals: Vec::new(),
             pos: params[1],
-            stack: Vec::new(),
             temp_tys: temp_types.to_vec(),
         };
 
@@ -1213,69 +1200,11 @@ fn compile_program(
         }
     }
     let jit_debug = std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some();
-    let jit_scalar = if jit_ok {
-        match compile_jit_program(&scalar_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, false) {
-            Ok(j) => Some(j),
-            Err(e) => {
-                if jit_debug {
-                    eprintln!("brian2-rustrt: scalar JIT bailed: {e}");
-                }
-                None
-            }
-        }
-    } else {
-        if jit_debug {
-            eprintln!("brian2-rustrt: JIT disabled (temp types/domain spec)");
-        }
-        None
-    };
-    let jit_vector = if jit_ok {
-        match compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, false) {
-            Ok(j) => Some(j),
-            Err(e) => {
-                if jit_debug {
-                    eprintln!("brian2-rustrt: vector JIT bailed: {e}");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // Optional F64X2 version of the vector program. The translator
-    // rejects (Err) or panics (caught here) on constructs Cranelift
-    // cannot vectorize; any failure simply leaves the scalar paths.
-    let jit_vector2 = if jit_ok && vec2_ok && spec_v == DomainSpec::Range {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, true)
-        })) {
-            Ok(Ok(j)) => {
-                if jit_debug {
-                    eprintln!("brian2-rustrt: vec2 JIT compiled");
-                }
-                Some(j)
-            }
-            Ok(Err(e)) => {
-                if jit_debug {
-                    eprintln!("brian2-rustrt: vec2 JIT bailed: {e}");
-                }
-                None
-            }
-            Err(_) => {
-                if jit_debug {
-                    eprintln!("brian2-rustrt: vec2 JIT panicked, falling back");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let vector_parallel_ok = jit_vector.is_some()
-        && spec_v == DomainSpec::Range
-        && prog_parallel_ok(&vector_prog_v, &slots_v);
+    if jit_debug && !jit_ok {
+        eprintln!("brian2-rustrt: JIT disabled (temp types/domain spec)");
+    }
     // Typed-IR entry points (milestone 4). Best-effort: any failure
-    // leaves the bytecode JIT/VM paths in charge.
+    // leaves the VM paths in charge.
     let ir_enabled_now = jit_ok && ir_enabled();
     let ir_scalar = compile_ir_maybe(
         ir_scalar_prog,
@@ -1300,8 +1229,7 @@ fn compile_program(
         "vector",
     );
     // F64X2 version of the IR vector program (range domains, stateupdate
-    // only via vec2_ok). Preferred over the bytecode vec2 kernel when it
-    // compiles; the bytecode one remains as fallback.
+    // only via vec2_ok).
     let ir_vector2 = compile_ir_maybe(
         ir_vector_prog,
         &slots_v,
@@ -1313,6 +1241,12 @@ fn compile_program(
         jit_debug,
         "vector2",
     );
+    // Parallel execution runs the IR vector kernel over disjoint
+    // chunks; the bytecode-program check (prog_parallel_ok) still
+    // guards rand-bearing programs.
+    let vector_parallel_ok = ir_vector.is_some()
+        && spec_v == DomainSpec::Range
+        && prog_parallel_ok(&vector_prog_v, &slots_v);
     Ok(Program {
         scalar_prog: scalar_prog_v,
         vector_prog: vector_prog_v,
@@ -1333,9 +1267,6 @@ fn compile_program(
         temp_types: temp_types_v,
         domain_spec: spec_v,
         mat_dtypes: mat_dtypes_v,
-        jit_scalar,
-        jit_vector,
-        jit_vector2,
         ir_scalar,
         ir_vector,
         ir_vector2,
@@ -2070,9 +2001,9 @@ impl Program {
             const_vals,
             materialize: mats,
         };
-        // JIT dispatch: compiled programs run natively; anything the
-        // translator rejected (or a materialize slot it does not know)
-        // falls back to the scalar VM paths below.
+        // Dispatch: parallel IR chunks > vec2 IR > scalar IR >
+        // VM. Anything the IR translator rejected (or a materialize
+        // slot it does not know) falls back to the VM paths below.
         let nslots = self.slots.len();
         let mut ftemps = vec![0.0f64; nslots];
         let mut itemps = vec![0i64; nslots];
@@ -2084,8 +2015,6 @@ impl Program {
             .materialize
             .iter()
             .all(|(s, _, _)| self.mat_dtypes.get(*s).copied().flatten().is_some());
-        let scalar_jit = if mat_ok { self.jit_scalar.as_ref() } else { None };
-        let vector_jit = if mat_ok { self.jit_vector.as_ref() } else { None };
         let slot_ptrs: Vec<i64> = state.cur_ptrs.iter().map(|p| *p as i64).collect();
         let domain_ptr: i64 = match &state.domain {
             Domain::Range(_) => 0,
@@ -2094,26 +2023,22 @@ impl Program {
         };
         let rand_state = &self.rand as *const RandState as i64;
         let n_dom = state.domain.len();
-        let parallel_will_run = vector_jit.is_some()
+        let parallel_will_run = mat_ok
             && self.vector_parallel_ok
             && state.domain_is_range
             && n_dom >= PAR_MIN
             && cached_parallelism() > 1
             && parallel_enabled();
-        // Vec2 entry point: IR-compiled kernel preferred, bytecode
-        // vec2 kernel as fallback.
-        let vec2_addr = self
-            .ir_vector2
-            .or_else(|| self.jit_vector2.as_ref().map(|j| j.func_addr));
+        let vec2_addr = self.ir_vector2;
         let use_vec2 = !parallel_will_run
             && mat_ok
             && vec2_enabled()
             && vec2_addr.is_some()
             && state.domain_is_range
             && n_dom >= 2;
-        // Typed-IR path sits below parallel/vec2 but above the
-        // bytecode JIT: same scalar/vector phase structure, IR entry
-        // points when available, bytecode JIT/VM for any missing phase.
+        // Typed-IR path sits below parallel/vec2: same scalar/vector
+        // phase structure, IR entry points when available, VM for any
+        // missing phase.
         let use_ir = !parallel_will_run
             && !use_vec2
             && mat_ok
@@ -2141,9 +2066,9 @@ impl Program {
             );
             draw_error_check()?;
             if n_dom % 2 == 1 {
-                if let Some(jit) = vector_jit {
+                if let Some(addr) = self.ir_vector {
                     call_jit_addr(
-                        jit.func_addr,
+                        addr,
                         rand_state,
                         1,
                         (n_dom - 1) as i64,
@@ -2159,6 +2084,36 @@ impl Program {
                     self.run_prog(&self.vector_prog, &mut state, py, false)?;
                 }
             }
+        } else if parallel_will_run {
+            // Parallel: scalar phase (IR kernel or VM), seed the temp
+            // buffers from its outcome, run the IR vector kernel over
+            // disjoint chunks. `ir_vector` is present whenever
+            // `vector_parallel_ok` holds.
+            if let Some(addr) = self.ir_scalar {
+                call_jit_addr(
+                    addr,
+                    rand_state,
+                    1,
+                    0,
+                    &slot_ptrs,
+                    &mut ftemps,
+                    &mut itemps,
+                    domain_ptr,
+                    &mat_ptrs,
+                );
+                draw_error_check()?;
+            } else {
+                self.run_prog(&self.scalar_prog, &mut state, py, true)?;
+                self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
+            }
+            self.run_jit_parallel(
+                self.ir_vector.unwrap(),
+                n_dom as i64,
+                &slot_ptrs,
+                &ftemps,
+                &itemps,
+                &mat_ptrs,
+            )?;
         } else if use_ir {
             if let Some(addr) = self.ir_scalar {
                 call_jit_addr(
@@ -2204,58 +2159,14 @@ impl Program {
                 }
             }
         } else {
-        if let Some(jit) = scalar_jit {
-            call_jit_addr(
-                jit.func_addr,
-                rand_state,
-                1,
-                0,
-                &slot_ptrs,
-                &mut ftemps,
-                &mut itemps,
-                domain_ptr,
-                &mat_ptrs,
-            );
-            draw_error_check()?;
-        } else {
+            // VM only: no IR entry points (or IR disabled via
+            // BRIAN_RUST_NO_IR=1).
             self.run_prog(&self.scalar_prog, &mut state, py, true)?;
-        }
-        if let Some(jit) = vector_jit {
-            if scalar_jit.is_none() {
-                self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
-            }
             let n = state.domain.len();
-            if self.vector_parallel_ok
-                && state.domain_is_range
-                && n >= PAR_MIN
-                && cached_parallelism() > 1
-                && parallel_enabled()
-            {
-                self.run_jit_parallel(jit, n as i64, &slot_ptrs, &ftemps, &itemps, &mat_ptrs)?;
-            } else {
-                call_jit_addr(
-                    jit.func_addr,
-                    rand_state,
-                    n as i64,
-                    0,
-                    &slot_ptrs,
-                    &mut ftemps,
-                    &mut itemps,
-                    domain_ptr,
-                    &mat_ptrs,
-                );
-                draw_error_check()?;
+            for pos in 0..n {
+                state.pos = pos;
+                self.run_prog(&self.vector_prog, &mut state, py, false)?;
             }
-        } else {
-        if scalar_jit.is_some() {
-            self.sync_buffers_to_state(&ftemps, &itemps, &mut state);
-        }
-        let n = state.domain.len();
-        for pos in 0..n {
-            state.pos = pos;
-            self.run_prog(&self.vector_prog, &mut state, py, false)?;
-        }
-        }
         }
         if let Some(c) = &compact {
             compact_threshold(c);
@@ -2726,14 +2637,6 @@ enum DomainSpec {
     I64,
 }
 
-fn ty_of_value(v: Value) -> Ty {
-    match v {
-        Value::F(_) => Ty::F,
-        Value::I(_) => Ty::I,
-        Value::B(_) => Ty::B,
-    }
-}
-
 fn dtype_ty(dt: DType) -> Ty {
     match dt {
         DType::F64 | DType::F32 => Ty::F,
@@ -2768,242 +2671,6 @@ fn binop_result_ty(op: Arith, a: Ty, b: Ty) -> Ty {
     } else {
         Ty::F
     }
-}
-
-fn call_result_ty(func: u8) -> Result<Ty, String> {
-    Ok(match func {
-        // ceil/floor return float in the Cython target (libm), unlike
-        // the numpy target's int32 cast; we match Cython.
-        0..=15 | 17 | 18 => Ty::F,
-        16 | 19 => Ty::I,
-        20 | 21 => Ty::F,
-        _ => return Err(format!("unknown func {func}")),
-    })
-}
-
-fn slot_static_ty(slots: &[Slot], temp_tys: &[Option<Ty>], slot: usize) -> Option<Ty> {
-    match &slots[slot] {
-        Slot::Const(v) => Some(ty_of_value(*v)),
-        Slot::ScalarArray { dtype, .. } | Slot::Array { dtype, .. } => Some(dtype_ty(*dtype)),
-        Slot::Temp => temp_tys.get(slot).copied().flatten(),
-        Slot::TimedArray { .. } => Some(Ty::F),
-    }
-}
-
-struct SimEntry {
-    stack: Vec<Ty>,
-    temps: Vec<Option<Ty>>,
-}
-
-fn sim_enqueue(
-    entries: &std::collections::HashMap<usize, SimEntry>,
-    queue: &mut std::collections::VecDeque<(usize, Vec<Ty>, Vec<Option<Ty>>)>,
-    pc: usize,
-    stack: Vec<Ty>,
-    temps: Vec<Option<Ty>>,
-) -> Result<(), String> {
-    if let Some(e) = entries.get(&pc) {
-        if e.stack == stack && e.temps == temps {
-            Ok(())
-        } else {
-            Err(format!("merge mismatch at {pc}"))
-        }
-    } else {
-        queue.push_back((pc, stack, temps));
-        Ok(())
-    }
-}
-
-/// Abstract-interpret the program computing, for every block start (entry
-/// and jump targets), the stack types and temp-slot types at block entry.
-/// Temp types come from Python's static tracking or from stores seen
-/// earlier in the same block. Fails (JIT disabled) on any inconsistency
-/// or unsupported instruction.
-fn simulate(
-    prog: &[Instr],
-    slots: &[Slot],
-    temp_types0: &[Option<Ty>],
-) -> Result<std::collections::HashMap<usize, SimEntry>, String> {
-    use std::collections::{HashMap, VecDeque};
-    let mut entries: HashMap<usize, SimEntry> = HashMap::new();
-    let mut queue: VecDeque<(usize, Vec<Ty>, Vec<Option<Ty>>)> = VecDeque::new();
-    queue.push_back((0, Vec::new(), temp_types0.to_vec()));
-    let mut steps = 0usize;
-    while let Some((pc0, stack0, temps0)) = queue.pop_front() {
-        if let Some(e) = entries.get(&pc0) {
-            if e.stack != stack0 || e.temps != temps0 {
-                return Err(format!("merge mismatch at {pc0}"));
-            }
-            continue;
-        }
-        entries.insert(
-            pc0,
-            SimEntry {
-                stack: stack0.clone(),
-                temps: temps0.clone(),
-            },
-        );
-        let mut stack = stack0;
-        let mut temps = temps0;
-        let mut cur = pc0;
-        loop {
-            steps += 1;
-            if steps > 2_000_000 {
-                return Err("simulation step limit".into());
-            }
-            if cur == prog.len() {
-                if !stack.is_empty() {
-                    return Err("stack not empty at end".into());
-                }
-                break;
-            }
-            if cur != pc0 && entries.contains_key(&cur) {
-                sim_enqueue(&entries, &mut queue, cur, stack.clone(), temps.clone())?;
-                break;
-            }
-            macro_rules! pop_ty {
-                () => {
-                    stack.pop().ok_or_else(|| "stack underflow".to_string())?
-                };
-            }
-            match prog[cur] {
-                Instr::Const(v) => {
-                    stack.push(ty_of_value(v));
-                    cur += 1;
-                }
-                Instr::Load(slot) => {
-                    let t = slot_static_ty(slots, &temps, slot).ok_or("load type unknown")?;
-                    stack.push(t);
-                    cur += 1;
-                }
-                Instr::LoadIndex => {
-                    stack.push(Ty::I);
-                    cur += 1;
-                }
-                Instr::Dup => {
-                    let t = *stack.last().ok_or("stack underflow")?;
-                    stack.push(t);
-                    cur += 1;
-                }
-                Instr::Pop => {
-                    pop_ty!();
-                    cur += 1;
-                }
-                Instr::Store { slot, .. } => {
-                    let ty = pop_ty!();
-                    match &slots[slot] {
-                        Slot::Temp => {
-                            if let Some(old) = temps[slot] {
-                                if old != ty {
-                                    return Err("temp type conflict".into());
-                                }
-                            }
-                            temps[slot] = Some(ty);
-                        }
-                        Slot::Const(_) | Slot::TimedArray { .. } => {
-                            return Err("bad store target".into())
-                        }
-                        _ => {}
-                    }
-                    cur += 1;
-                }
-                Instr::StoreOp { slot, op, .. } => {
-                    let rhs = pop_ty!();
-                    let cur_ty = slot_static_ty(slots, &temps, slot).ok_or("storeop type")?;
-                    let res = binop_result_ty(op, cur_ty, rhs);
-                    match &slots[slot] {
-                        Slot::Temp => {
-                            if let Some(old) = temps[slot] {
-                                if old != res {
-                                    return Err("temp type conflict".into());
-                                }
-                            }
-                            temps[slot] = Some(res);
-                        }
-                        Slot::Const(_) | Slot::TimedArray { .. } => {
-                            return Err("bad storeop target".into())
-                        }
-                        _ => {}
-                    }
-                    cur += 1;
-                }
-                Instr::Jump(t) => {
-                    sim_enqueue(&entries, &mut queue, t, stack.clone(), temps.clone())?;
-                    break;
-                }
-                Instr::JumpIfFalse(t) | Instr::JumpIfTrue(t) => {
-                    pop_ty!();
-                    sim_enqueue(&entries, &mut queue, t, stack.clone(), temps.clone())?;
-                    cur += 1;
-                }
-                Instr::Neg => {
-                    let t = pop_ty!();
-                    stack.push(if t == Ty::B { Ty::I } else { t });
-                    cur += 1;
-                }
-                Instr::Not => {
-                    pop_ty!();
-                    stack.push(Ty::B);
-                    cur += 1;
-                }
-                Instr::BinOp(op) => {
-                    let b = pop_ty!();
-                    let a = pop_ty!();
-                    if op == Arith::Pow && a == Ty::I && b == Ty::I {
-                        return Err("int pow".into());
-                    }
-                    stack.push(binop_result_ty(op, a, b));
-                    cur += 1;
-                }
-                Instr::Cmp(_) => {
-                    pop_ty!();
-                    pop_ty!();
-                    stack.push(Ty::B);
-                    cur += 1;
-                }
-                Instr::Call { func, argc } => {
-                    for _ in 0..argc {
-                        pop_ty!();
-                    }
-                    stack.push(call_result_ty(func)?);
-                    cur += 1;
-                }
-                Instr::CallTa { slot, argc } => {
-                    for _ in 0..argc {
-                        pop_ty!();
-                    }
-                    if !matches!(slots[slot], Slot::TimedArray { .. }) {
-                        return Err("call_ta bad slot".into());
-                    }
-                    stack.push(Ty::F);
-                    cur += 1;
-                }
-                Instr::Band | Instr::Bor => {
-                    pop_ty!();
-                    pop_ty!();
-                    stack.push(Ty::B);
-                    cur += 1;
-                }
-                Instr::Select => {
-                    let e = pop_ty!();
-                    let t = pop_ty!();
-                    pop_ty!();
-                    stack.push(
-                        if t == Ty::F || e == Ty::F {
-                            Ty::F
-                        } else if t == Ty::I || e == Ty::I {
-                            Ty::I
-                        } else {
-                            Ty::B
-                        },
-                    );
-                    cur += 1;
-                }
-                _ => return Err("unsupported instruction for JIT".into()),
-            }
-        }
-    }
-    Ok(entries)
 }
 
 fn dtype_elem_size(dt: DType) -> i64 {
@@ -3064,7 +2731,6 @@ struct Translator<'a, 'b> {
     vec2: bool,
     frefs: &'a std::collections::HashMap<String, FuncRef>,
     mat_dtypes: &'a [Option<DType>],
-    p_len: IrValue,
     p_slot_ptrs: IrValue,
     p_ftemps: IrValue,
     p_itemps: IrValue,
@@ -3076,7 +2742,6 @@ struct Translator<'a, 'b> {
     // change during execution), instead of reloading per access.
     slot_ptr_vals: Vec<IrValue>,
     pos: IrValue,
-    stack: Vec<(IrValue, Ty)>,
     temp_tys: Vec<Option<Ty>>,
 }
 
@@ -3964,422 +3629,6 @@ fn make_jit_module() -> Result<JITModule, String> {
     Ok(JITModule::new(builder))
 }
 
-fn compile_jit_program(
-    prog: &[Instr],
-    slots: &[Slot],
-    temp_types: &[Option<Ty>],
-    spec: DomainSpec,
-    mat_dtypes: &[Option<DType>],
-    vec2: bool,
-) -> Result<JitCompiled, String> {
-    let entries = simulate(prog, slots, temp_types)?;
-    let mut module = make_jit_module()?;
-
-    let mut sig = module.make_signature();
-    for _ in 0..8 {
-        sig.params.push(AbiParam::new(ctypes::I64));
-    }
-    let func_id = module
-        .declare_function("brian_prog", Linkage::Local, &sig)
-        .map_err(|e| format!("{e}"))?;
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig.clone();
-    ctx.func.name = UserFuncName::user(0, func_id.as_u32());
-    let mut fctx = FunctionBuilderContext::new();
-    let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut fctx);
-
-    // Declare imported functions and record their FuncRefs.
-    let mut frefs: std::collections::HashMap<String, FuncRef> = std::collections::HashMap::new();
-    let decl1 = |module: &mut JITModule, bcx: &mut FunctionBuilder, name: &str, frefs: &mut std::collections::HashMap<String, FuncRef>| -> Result<(), String> {
-        let s = Signature {
-            params: vec![AbiParam::new(ctypes::F64)],
-            returns: vec![AbiParam::new(ctypes::F64)],
-            call_conv: sig.call_conv,
-        };
-        let id = module
-            .declare_function(name, Linkage::Import, &s)
-            .map_err(|e| format!("{e}"))?;
-        let fr = module.declare_func_in_func(id, &mut bcx.func);
-        frefs.insert(name.to_string(), fr);
-        Ok(())
-    };
-    for name in MATH1_NAMES {
-        if name != "sqrt" {
-            decl1(&mut module, &mut bcx, name, &mut frefs)?;
-        }
-    }
-    decl1(&mut module, &mut bcx, "log1p", &mut frefs)?;
-    decl1(&mut module, &mut bcx, "expm1", &mut frefs)?;
-    {
-        let s = Signature {
-            params: vec![AbiParam::new(ctypes::F64), AbiParam::new(ctypes::F64)],
-            returns: vec![AbiParam::new(ctypes::F64)],
-            call_conv: sig.call_conv,
-        };
-        let id = module
-            .declare_function("pow", Linkage::Import, &s)
-            .map_err(|e| format!("{e}"))?;
-        let fr = module.declare_func_in_func(id, &mut bcx.func);
-        frefs.insert("pow".to_string(), fr);
-    }
-    {
-        let s = Signature {
-            params: vec![AbiParam::new(ctypes::I64), AbiParam::new(ctypes::I64)],
-            returns: vec![AbiParam::new(ctypes::F64)],
-            call_conv: sig.call_conv,
-        };
-        let id = module
-            .declare_function("brian_rand_draw", Linkage::Import, &s)
-            .map_err(|e| format!("{e}"))?;
-        let fr = module.declare_func_in_func(id, &mut bcx.func);
-        frefs.insert("brian_rand_draw".to_string(), fr);
-    }
-
-    // Blocks: entry and header are created first (entry must head the
-    // layout), then exit, then one block per bytecode block start.
-    let entry_block = bcx.create_block();
-    let header = bcx.create_block();
-    bcx.append_block_param(header, ctypes::I64);
-    let exit_block = bcx.create_block();
-    let mut starts: Vec<usize> = entries.keys().copied().collect();
-    starts.sort_unstable();
-    let mut blocks: std::collections::HashMap<usize, Block> = std::collections::HashMap::new();
-    for pc in &starts {
-        let b = bcx.create_block();
-        bcx.append_block_param(b, ctypes::I64);
-        for ty in &entries[pc].stack {
-            bcx.append_block_param(b, cty_mode(*ty, vec2));
-        }
-        blocks.insert(*pc, b);
-    }
-    bcx.append_block_params_for_function_params(entry_block);
-    let params: Vec<IrValue> = bcx.block_params(entry_block).to_vec();
-    let mut tr = Translator {
-        bcx,
-        slots,
-        spec,
-        vec2,
-        frefs: &frefs,
-        mat_dtypes,
-        p_len: params[0],
-        p_slot_ptrs: params[1],
-        p_ftemps: params[2],
-        p_itemps: params[3],
-        p_domain: params[4],
-        p_rand: params[5],
-        p_mat_ptrs: params[6],
-        p_offset: params[7],
-        slot_ptr_vals: Vec::new(),
-        pos: params[1],
-        stack: Vec::new(),
-        temp_tys: Vec::new(),
-    };
-
-    tr.bcx.switch_to_block(entry_block);
-    {
-        let base = tr.p_slot_ptrs;
-        let mut loaded = Vec::with_capacity(slots.len());
-        for slot in 0..slots.len() {
-            loaded.push(
-                tr.bcx
-                    .ins()
-                    .load(ctypes::I64, MemFlags::new(), base, (slot * 8) as i32),
-            );
-        }
-        tr.slot_ptr_vals = loaded;
-    }
-    let zero = tr.iconst(0);
-    tr.bcx.ins().jump(header, &[BlockArg::Value(zero)]);
-    tr.bcx.switch_to_block(header);
-    let hpos = tr.bcx.block_params(header)[0];
-    let plen = params[0];
-    let ge = tr.bcx.ins().icmp(IntCC::SignedGreaterThanOrEqual, hpos, plen);
-    tr.bcx
-        .ins()
-        .brif(ge, exit_block, &[], blocks[&0], &[BlockArg::Value(hpos)]);
-    tr.bcx.switch_to_block(exit_block);
-    tr.bcx.ins().return_(&[]);
-
-    for pc in &starts {
-        let block = blocks[pc];
-        tr.bcx.switch_to_block(block);
-        let bparams: Vec<IrValue> = tr.bcx.block_params(block).to_vec();
-        tr.pos = bparams[0];
-        tr.stack = bparams[1..]
-            .iter()
-            .copied()
-            .zip(entries[pc].stack.iter().copied())
-            .map(|(v, t)| (v, t))
-            .collect();
-        tr.temp_tys = entries[pc].temps.clone();
-        let mut cur = *pc;
-        loop {
-            if cur == prog.len() {
-                let one = tr.iconst(if tr.vec2 { 2 } else { 1 });
-                let pos = tr.pos;
-                let np = tr.bcx.ins().iadd(pos, one);
-                tr.bcx.ins().jump(header, &[BlockArg::Value(np)]);
-                break;
-            }
-            if cur != *pc {
-                if let Some(&tb) = blocks.get(&cur) {
-                    let mut jargs: Vec<BlockArg> = Vec::with_capacity(tr.stack.len() + 1);
-                    jargs.push(BlockArg::Value(tr.pos));
-                    jargs.extend(tr.stack.iter().map(|(v, _)| BlockArg::Value(*v)));
-                    tr.bcx.ins().jump(tb, &jargs);
-                    break;
-                }
-            }
-            macro_rules! popv {
-                () => {
-                    tr.stack
-                        .pop()
-                        .ok_or_else(|| "stack underflow".to_string())?
-                };
-            }
-            macro_rules! jump_args {
-                () => {{
-                    let mut jargs: Vec<BlockArg> = Vec::with_capacity(tr.stack.len() + 1);
-                    jargs.push(BlockArg::Value(tr.pos));
-                    jargs.extend(tr.stack.iter().map(|(v, _)| BlockArg::Value(*v)));
-                    jargs
-                }};
-            }
-            match prog[cur] {
-                Instr::Const(v) => {
-                    let t = tr.const_ir(v);
-                    tr.stack.push(t);
-                    cur += 1;
-                }
-                Instr::Load(slot) => {
-                    let t = tr.load_slot(slot)?;
-                    tr.stack.push(t);
-                    cur += 1;
-                }
-                Instr::LoadIndex => {
-                    if tr.vec2 {
-                        // Two consecutive domain indices as I64X2.
-                        let dv = tr.domain_value()?;
-                        let base = tr.bcx.ins().splat(ctypes::I64X2, dv);
-                        let z = tr.viconst(0);
-                        let one = tr.iconst(1);
-                        let off = tr.bcx.ins().insertlane(z, one, 1);
-                        let v = tr.bcx.ins().iadd(base, off);
-                        tr.stack.push((v, Ty::I));
-                    } else {
-                        let v = tr.domain_value()?;
-                        tr.stack.push((v, Ty::I));
-                    }
-                    cur += 1;
-                }
-                Instr::Dup => {
-                    let t = *tr.stack.last().ok_or("stack underflow")?;
-                    tr.stack.push(t);
-                    cur += 1;
-                }
-                Instr::Pop => {
-                    popv!();
-                    cur += 1;
-                }
-                Instr::Store { slot, cond } => {
-                    let v = popv!();
-                    match cond {
-                        Some(cs) => {
-                            let c = tr.load_slot(cs)?;
-                            if tr.vec2 {
-                                // Branchless conditional store: select
-                                // the new value where cond holds, else
-                                // keep the current slot value.
-                                let cur_v = tr.load_slot(slot)?;
-                                let r = tr.select_ir(c, v, cur_v)?;
-                                tr.store_slot(slot, r)?;
-                                cur += 1;
-                                continue;
-                            }
-                            let c8 = tr.to_bool_i8(c);
-                            let z = tr.iconst8(0);
-                            let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
-                            let body = tr.bcx.create_block();
-                            let join = tr.bcx.create_block();
-                            tr.bcx.ins().brif(isfalse, join, &[], body, &[]);
-                            tr.bcx.switch_to_block(body);
-                            tr.store_slot(slot, v)?;
-                            tr.bcx.ins().jump(join, &[]);
-                            tr.bcx.switch_to_block(join);
-                        }
-                        None => tr.store_slot(slot, v)?,
-                    }
-                    cur += 1;
-                }
-                Instr::StoreOp { slot, op, cond } => {
-                    let rhs = popv!();
-                    let cur_v = tr.load_slot(slot)?;
-                    let res = tr.binop_ir(op, cur_v, rhs)?;
-                    match cond {
-                        Some(cs) => {
-                            let c = tr.load_slot(cs)?;
-                            if tr.vec2 {
-                                // Branchless conditional store-op (see
-                                // the Store arm above).
-                                let r = tr.select_ir(c, res, cur_v)?;
-                                tr.store_slot(slot, r)?;
-                                cur += 1;
-                                continue;
-                            }
-                            let c8 = tr.to_bool_i8(c);
-                            let z = tr.iconst8(0);
-                            let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
-                            let body = tr.bcx.create_block();
-                            let join = tr.bcx.create_block();
-                            tr.bcx.ins().brif(isfalse, join, &[], body, &[]);
-                            tr.bcx.switch_to_block(body);
-                            tr.store_slot(slot, res)?;
-                            tr.bcx.ins().jump(join, &[]);
-                            tr.bcx.switch_to_block(join);
-                        }
-                        None => tr.store_slot(slot, res)?,
-                    }
-                    cur += 1;
-                }
-                Instr::Jump(t) => {
-                    let jargs = jump_args!();
-                    tr.bcx.ins().jump(blocks[&t], &jargs);
-                    break;
-                }
-                Instr::JumpIfFalse(t) => {
-                    if tr.vec2 {
-                        return Err("vec2 conditional jump".into());
-                    }
-                    let v = popv!();
-                    let c8 = tr.to_bool_i8(v);
-                    let z = tr.iconst8(0);
-                    let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
-                    let jargs = jump_args!();
-                    let else_block = tr.bcx.create_block();
-                    tr.bcx
-                        .ins()
-                        .brif(isfalse, blocks[&t], &jargs, else_block, &[]);
-                    tr.bcx.switch_to_block(else_block);
-                    cur += 1;
-                }
-                Instr::JumpIfTrue(t) => {
-                    if tr.vec2 {
-                        return Err("vec2 conditional jump".into());
-                    }
-                    let v = popv!();
-                    let c8 = tr.to_bool_i8(v);
-                    let jargs = jump_args!();
-                    let else_block = tr.bcx.create_block();
-                    tr.bcx
-                        .ins()
-                        .brif(c8, blocks[&t], &jargs, else_block, &[]);
-                    tr.bcx.switch_to_block(else_block);
-                    cur += 1;
-                }
-                Instr::Neg => {
-                    let v = popv!();
-                    let r = tr.neg_ir(v);
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::Not => {
-                    let v = popv!();
-                    let r = tr.not_ir(v)?;
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::BinOp(op) => {
-                    let b = popv!();
-                    let a = popv!();
-                    let r = tr.binop_ir(op, a, b)?;
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::Cmp(op) => {
-                    let b = popv!();
-                    let a = popv!();
-                    let r = tr.cmp_ir(op, a, b);
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::Call { func, argc } => {
-                    if tr.vec2 && !matches!(func, 3 | 13 | 19) {
-                        // Only sqrt (3), fabs (13) and timestep (19)
-                        // have vector forms; other libcalls are scalar.
-                        return Err("vec2 call".into());
-                    }
-                    let n = argc as usize;
-                    if tr.stack.len() < n {
-                        return Err("stack underflow".into());
-                    }
-                    let args: Vec<(IrValue, Ty)> = tr.stack.split_off(tr.stack.len() - n);
-                    let r = tr.call_ir(func, args)?;
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::CallTa { slot, argc } => {
-                    if tr.vec2 {
-                        return Err("vec2 timedarray call".into());
-                    }
-                    let n = argc as usize;
-                    if tr.stack.len() < n {
-                        return Err("stack underflow".into());
-                    }
-                    let args: Vec<(IrValue, Ty)> = tr.stack.split_off(tr.stack.len() - n);
-                    let r = tr.call_ta_ir(slot, args)?;
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                Instr::Band => {
-                    let b = popv!();
-                    let a = popv!();
-                    let v = tr.bcx.ins().band(a.0, b.0);
-                    tr.stack.push((v, Ty::B));
-                    cur += 1;
-                }
-                Instr::Bor => {
-                    let b = popv!();
-                    let a = popv!();
-                    let v = tr.bcx.ins().bor(a.0, b.0);
-                    tr.stack.push((v, Ty::B));
-                    cur += 1;
-                }
-                Instr::Select => {
-                    let e = popv!();
-                    let t = popv!();
-                    let c = popv!();
-                    let r = tr.select_ir(c, t, e)?;
-                    tr.stack.push(r);
-                    cur += 1;
-                }
-                _ => return Err("unsupported instruction for JIT".into()),
-            }
-        }
-    }
-    tr.bcx.seal_all_blocks();
-    let Translator { bcx, .. } = tr;
-    bcx.finalize();
-    if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
-        cranelift::verify_function(
-            &ctx.func,
-            &cranelift::settings::Flags::new(cranelift::settings::builder()),
-        )
-        .map_err(|e| format!("verify: {e}"))?;
-    }
-    module
-        .define_function(func_id, &mut ctx)
-        .map_err(|e| format!("{e}"))?;
-    module.clear_context(&mut ctx);
-    module
-        .finalize_definitions()
-        .map_err(|e| format!("{e}"))?;
-    let addr = module.get_finalized_function(func_id);
-    Ok(JitCompiled {
-        module,
-        func_addr: addr as usize,
-    })
-}
-
 /// Minimum domain length for parallel JIT execution. Below this the
 /// work per operation does not amortise dispatch latency.
 const PAR_MIN: usize = 16384;
@@ -4573,13 +3822,14 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
 }
 
 impl Program {
-    /// Run the vector JIT function over disjoint range chunks in
-    /// parallel, each with its own temp buffers seeded from the scalar
-    /// program's outcome. Caller guarantees `prog_parallel_ok`, a range
-    /// domain, and a `DomainSpec::Range` program.
+    /// Run the IR vector kernel (`func_addr`) over disjoint range
+    /// chunks in parallel, each with its own temp buffers seeded from
+    /// the scalar program's outcome. Caller guarantees
+    /// `vector_parallel_ok`, a range domain, and a
+    /// `DomainSpec::Range` program.
     fn run_jit_parallel(
         &self,
-        jit: &JitCompiled,
+        func_addr: usize,
         n: i64,
         slot_ptrs: &[i64],
         seed_f: &[f64],
@@ -4606,7 +3856,7 @@ impl Program {
             // Release bump of `gen` after this write publishes it.
             let inner = unsafe { &mut *pool.job.get() };
             *inner = Some(ParJob {
-                func_addr: jit.func_addr,
+                func_addr,
                 rand_state: &self.rand as *const RandState as i64,
                 slot_ptrs: std::sync::Arc::new(slot_ptrs.to_vec()),
                 mat_ptrs: std::sync::Arc::new(mat_ptrs.to_vec()),
@@ -4624,7 +3874,7 @@ impl Program {
             let mut ft = seed_f.to_vec();
             let mut it = seed_i.to_vec();
             call_jit_addr(
-                jit.func_addr,
+                func_addr,
                 &self.rand as *const RandState as i64,
                 len,
                 start,
