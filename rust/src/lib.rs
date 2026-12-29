@@ -2362,16 +2362,62 @@ impl Program {
                 let mut iax = vec![0i64; (nslots + 2) * lanes];
                 self.sync_state_to_buffers_lanes(&state, &mut favx, &mut iax, lanes);
                 let n_aligned = (n_dom & !(lanes - 1)) as i64;
-                self.run_jit_parallel(
-                    avx_addr,
-                    n_aligned,
-                    &slot_ptrs,
-                    &favx,
-                    &iax,
-                    &mat_ptrs,
-                    lanes as i64,
-                    0,
-                )?;
+                // Parallel direct emission gate (mirrors the serial
+                // direct gate): fused program, matching eventspace
+                // element size, byte-bool not_refractory.
+                let direct_par = match (self.avx_direct, &compact) {
+                    (Some((daddr, dlanes, des)), Some(c))
+                        if dlanes == lanes
+                            && ((des == 4 && c.ev_dtype == DType::I32)
+                                || (des == 8 && c.ev_dtype == DType::I64))
+                            && c.not_refr.map_or(true, |(_, d)| d == DType::Bool) =>
+                    {
+                        Some((daddr, des))
+                    }
+                    _ => None,
+                };
+                if let Some((daddr, des)) = direct_par {
+                    let c = compact.as_ref().unwrap();
+                    write_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1, Value::I(0));
+                    let (nr_ptr, ls_ptr) = match (c.not_refr, c.lastspike) {
+                        (Some((p, _)), Some(ls)) => (p as i64, ls as i64),
+                        _ => (0, 0),
+                    };
+                    let mut tcell = vec![c.t];
+                    let mut matd = mat_ptrs.clone();
+                    matd.push(c.ev_ptr as i64);
+                    matd.push((c.ev_ptr as usize + (c.ev_len - 1) * des) as i64);
+                    matd.push(ls_ptr);
+                    matd.push(tcell.as_mut_ptr() as i64);
+                    matd.push(nr_ptr);
+                    let total = self.run_jit_parallel(
+                        daddr,
+                        n_aligned,
+                        &slot_ptrs,
+                        &favx,
+                        &iax,
+                        &matd,
+                        lanes as i64,
+                        0,
+                        Some(nslots),
+                        des,
+                    )?;
+                    draw_error_check()?;
+                    direct_tail = Some((n_aligned as usize, total as usize));
+                } else {
+                    self.run_jit_parallel(
+                        avx_addr,
+                        n_aligned,
+                        &slot_ptrs,
+                        &favx,
+                        &iax,
+                        &mat_ptrs,
+                        lanes as i64,
+                        0,
+                        None,
+                        0,
+                    )?;
+                }
                 if (n_dom as i64) > n_aligned {
                     if let Some(sa) = self.ir_vector {
                         call_jit_addr(
@@ -2398,6 +2444,8 @@ impl Program {
                     &mat_ptrs,
                     1,
                     domain_ptr,
+                    None,
+                    0,
                 )?;
             }
         } else if use_ir {
@@ -4132,6 +4180,24 @@ fn prog_parallel_ok(prog: &[Instr], slots: &[Slot]) -> bool {
 /// near-zero wake latency) and park during longer Python phases. The
 /// pool is created lazily on first parallel dispatch and lives for the
 /// process lifetime; there is no shutdown path (workers are detached).
+/// Per-range private event buffers for parallel direct emission.
+#[derive(Clone)]
+struct DirectPatch {
+    ev_idx: usize,
+    count_idx: usize,
+    buffers: std::sync::Arc<Vec<usize>>, // per-range ev base ptrs
+    counts: std::sync::Arc<Vec<std::sync::atomic::AtomicI64>>,
+}
+
+impl DirectPatch {
+    fn patched(&self, mat_ptrs: &[i64], slot: usize) -> Vec<i64> {
+        let mut m = mat_ptrs.to_vec();
+        m[self.ev_idx] = self.buffers[slot] as i64;
+        m[self.count_idx] = &self.counts[slot] as *const std::sync::atomic::AtomicI64 as i64;
+        m
+    }
+}
+
 #[derive(Clone)]
 enum ParJobKind {
     /// Run a JIT kernel over each range chunk (range or index domains;
@@ -4144,6 +4210,10 @@ enum ParJobKind {
         seed_f: std::sync::Arc<Vec<f64>>,
         seed_i: std::sync::Arc<Vec<i64>>,
         domain_ptr: i64,
+        // Direct-emission patch: per-range private event buffers +
+        // count cells substituted into mat_ptrs[ev_idx/count_idx]
+        // by each worker (dispatcher merges in range order).
+        direct_patch: Option<DirectPatch>,
     },
     /// Threshold compaction scan over each range chunk: collects the
     /// spiking positions (inline nr/lastspike side effects, exactly as
@@ -4302,9 +4372,18 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
                                 seed_f,
                                 seed_i,
                                 domain_ptr,
+                                direct_patch,
                             } => {
                                 let mut ft = (**seed_f).clone();
                                 let mut it = (**seed_i).clone();
+                                let patched;
+                                let mp: &[i64] = match direct_patch {
+                                    Some(p) => {
+                                        patched = p.patched(mat_ptrs, idx);
+                                        &patched
+                                    }
+                                    None => mat_ptrs,
+                                };
                                 call_jit_addr(
                                     *func_addr,
                                     *rand_state,
@@ -4314,7 +4393,7 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
                                     &mut ft,
                                     &mut it,
                                     *domain_ptr,
-                                    mat_ptrs,
+                                    mp,
                                 );
                             }
                             ParJobKind::Compact {
@@ -4383,7 +4462,14 @@ impl Program {
         mat_ptrs: &[i64],
         align: i64,
         domain_ptr: i64,
-    ) -> PyResult<()> {
+        // Direct emission: Some(mat_base) where mat_ptrs[mat_base]
+        // is the real eventspace and [mat_base+1] its count slot;
+        // each range gets a private buffer + count cell, merged
+        // here in range order. Returns the total spike count.
+        // None: returns -1.
+        direct_base: Option<usize>,
+        ev_es: usize,
+    ) -> PyResult<i64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let pool = par_pool();
         let nworkers = pool.workers as i64;
@@ -4403,6 +4489,37 @@ impl Program {
         }
         let active_workers = pool.workers;
         let main_range = ranges.get(pool.workers).copied();
+        // Direct emission: private per-range buffers (capacity =
+        // range length; only the first count*es bytes are written
+        // by the kernel and read back here, so uninitialized tail
+        // bytes are never observed) + zeroed count cells.
+        let mut direct_storage: Vec<Vec<u8>> = Vec::new();
+        let direct_patch: Option<DirectPatch> = direct_base.map(|base| {
+            let mut ptrs: Vec<usize> = Vec::with_capacity(ranges.len());
+            for &(_s, len) in ranges.iter() {
+                let cap = (len as usize) * ev_es;
+                let mut buf: Vec<u8> = Vec::with_capacity(cap);
+                // SAFETY: capacity cap bytes allocated; kernel
+                // writes at most cap bytes (count <= range length),
+                // dispatcher reads only count*es bytes.
+                unsafe {
+                    buf.set_len(cap);
+                }
+                ptrs.push(buf.as_mut_ptr() as usize);
+                direct_storage.push(buf);
+            }
+            DirectPatch {
+                ev_idx: base,
+                count_idx: base + 1,
+                buffers: std::sync::Arc::new(ptrs),
+                counts: std::sync::Arc::new(
+                    ranges
+                        .iter()
+                        .map(|_| std::sync::atomic::AtomicI64::new(0))
+                        .collect(),
+                ),
+            }
+        });
         {
             // SAFETY: previous generation's workers have all reported
             // done (observed below on the previous dispatch), and the
@@ -4417,6 +4534,7 @@ impl Program {
                     seed_f: std::sync::Arc::new(seed_f.to_vec()),
                     seed_i: std::sync::Arc::new(seed_i.to_vec()),
                     domain_ptr,
+                    direct_patch: direct_patch.clone(),
                 },
                 ranges,
             });
@@ -4429,6 +4547,14 @@ impl Program {
         if let Some((start, len)) = main_range {
             let mut ft = seed_f.to_vec();
             let mut it = seed_i.to_vec();
+            let patched;
+            let mp: &[i64] = match &direct_patch {
+                Some(p) => {
+                    patched = p.patched(mat_ptrs, pool.workers);
+                    &patched
+                }
+                None => mat_ptrs,
+            };
             call_jit_addr(
                 func_addr,
                 &self.rand as *const RandState as i64,
@@ -4438,7 +4564,7 @@ impl Program {
                 &mut ft,
                 &mut it,
                 domain_ptr,
-                mat_ptrs,
+                mp,
             );
         }
         let mut spins = 0u32;
@@ -4454,7 +4580,28 @@ impl Program {
                 "worker thread panicked during parallel JIT execution",
             ));
         }
-        Ok(())
+        // Direct-emission merge in range order (bit-identical to
+        // the serial direct kernel): prefix-copy each private
+        // buffer into the real eventspace at mat_ptrs[ev_idx].
+        if let (Some(patch), Some(base)) = (&direct_patch, direct_base) {
+            let ev = mat_ptrs[base] as *mut u8;
+            let mut offset: usize = 0;
+            for (i, buf) in direct_storage.iter().enumerate() {
+                let cnt = patch.counts[i].load(std::sync::atomic::Ordering::Relaxed) as usize;
+                if cnt > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buf.as_ptr(),
+                            ev.add(offset * ev_es),
+                            cnt * ev_es,
+                        );
+                    }
+                    offset += cnt;
+                }
+            }
+            return Ok(offset as i64);
+        }
+        Ok(-1)
     }
 
     /// Parallel threshold compaction: chunked scan via the pool,
