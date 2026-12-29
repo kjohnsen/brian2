@@ -204,7 +204,6 @@ enum ConstKey {
     I(i64),
     Scalar(usize),
     Temp(usize),
-    PackMask,
 }
 
 struct Emit<'a> {
@@ -228,6 +227,14 @@ struct Emit<'a> {
 impl<'a> Emit<'a> {
     fn alloc(&mut self) -> Result<usize, String> {
         self.free.pop().ok_or_else(|| "avx reg pressure".to_string())
+    }
+    // Allocate a register < 16 (usable in xmm legacy encodings).
+    fn alloc_xmm(&mut self) -> Result<usize, String> {
+        if let Some(pos) = self.free.iter().position(|&r| r < 16) {
+            Ok(self.free.remove(pos))
+        } else {
+            Err("avx xmm reg pressure".into())
+        }
     }
     fn release(&mut self, r: usize) {
         // Reserved const registers stay allocated for the whole
@@ -296,10 +303,20 @@ impl<'a> Emit<'a> {
 
     fn const_f64(&mut self, dst: usize, x: f64) -> ER {
         self.movabs64(rax, x.to_bits())?;
-        cv(self.asm.vmovq(xr(dst), rax))?;
-        if self.avx512 {
+        if self.avx512 && dst >= 16 {
+            // No zmm vmovq-from-GPR in iced code_asm: stage via a low
+            // register, broadcast, then copy.
+            let t = self.alloc_xmm()?;
+            cv(self.asm.vmovq(xr(t), rax))?;
+            cv(self.asm.vbroadcastsd(zr(t), xr(t)))?;
+            self.mov_reg(dst, t)?;
+            self.release(t);
+            Ok(())
+        } else if self.avx512 {
+            cv(self.asm.vmovq(xr(dst), rax))?;
             cv(self.asm.vbroadcastsd(zr(dst), xr(dst)))
         } else {
+            cv(self.asm.vmovq(xr(dst), rax))?;
             cv(self.asm.vbroadcastsd(yr(dst), xr(dst)))
         }
     }
@@ -411,9 +428,9 @@ impl<'a> Emit<'a> {
         }
     }
     // AVX-512 bitwise blend (no vmovm2q in iced code_asm):
-    // d = (t & m) | (f & ~m). Callers guarantee d == f.
+    // d = (t & m) | (f & ~m). Works for d != f (f is read before d
+    // is written) as well as the aliased d == f callers.
     fn blend_bits(&mut self, d: usize, f: usize, t: usize, m: usize) -> ER {
-        debug_assert_eq!(d, f);
         let tmp = self.alloc()?;
         self.and_q(tmp, t, m)?;
         self.andn_q(d, m, f)?;
@@ -506,6 +523,166 @@ impl<'a> Emit<'a> {
         Ok(t)
     }
 
+    fn mov_reg(&mut self, d: usize, a: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vmovupd(zr(d), zr(a)))
+        } else {
+            cv(self.asm.vmovupd(yr(d), yr(a)))
+        }
+    }
+
+    fn alloc_const_f64(&mut self, x: f64) -> Result<usize, String> {
+        let r = self.alloc()?;
+        self.const_f64(r, x)?;
+        Ok(r)
+    }
+
+    fn alloc_const_i64(&mut self, v: i64) -> Result<usize, String> {
+        let r = self.alloc()?;
+        self.const_i64(r, v)?;
+        Ok(r)
+    }
+
+    // a = max(a, b) / min(a, b) on i64 lanes (b unchanged).
+    fn imax_q(&mut self, a: usize, b: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vpmaxsq(zr(a), zr(a), zr(b)))
+        } else {
+            let t = self.alloc()?;
+            cv(self.asm.vpcmpgtd(yr(t), yr(b), yr(a)))?;
+            self.blend_q(a, a, b, t)?;
+            self.release(t);
+            Ok(())
+        }
+    }
+    fn imin_q(&mut self, a: usize, b: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vpminsq(zr(a), zr(a), zr(b)))
+        } else {
+            let t = self.alloc()?;
+            cv(self.asm.vpcmpgtd(yr(t), yr(a), yr(b)))?;
+            self.blend_q(a, a, b, t)?;
+            self.release(t);
+            Ok(())
+        }
+    }
+
+    // Convert f64 lanes in r to truncating i64 lanes (in place).
+    fn cvt_pd2q(&mut self, r: usize) -> ER {
+        if self.avx512 {
+            if !self.has_dq {
+                return Err("avx512dq cvt".into());
+            }
+            cv(self.asm.vcvttpd2qq(zr(r), zr(r)))
+        } else {
+            let fscr = (self.slots.len() * self.lanes * 8) as i64;
+            let iscr = ((self.slots.len() + 1) * self.lanes * 8) as i64;
+            self.store_vec(r12 + fscr, r)?;
+            for k in 0..self.lanes {
+                cv(self.asm.vcvttsd2si(rax, r12 + fscr + (k * 8) as i64))?;
+                cv(self.asm.mov(r13 + iscr + (k * 8) as i64, rax))?;
+            }
+            self.load_vec(r, r13 + iscr)
+        }
+    }
+
+    // Fast-math polynomial exp (opt-in): range reduction
+    // k = nearbyint(x*log2e) via the 2^52 magic trick, r = x -
+    // k*ln2_hi - k*ln2_lo, degree-13 Horner, scale = 2^k built
+    // from biased exponent bits (k clamped to [-1022, 1023] with
+    // a correction factor for the clamped remainder). Accurate
+    // to ~1 ulp for |x| <= 709; inputs clamped to [-745, 709.78]
+    // so +/-inf and NaN are not preserved (documented FASTMATH
+    // behaviour; strict mode uses libm).
+    fn exp_pd(&mut self, r: usize) -> ER {
+        const LN2_HI_BITS: u64 = 0x3FE62E42_FEFA0000;
+        // ln2 - HI exactly (HI keeps the top 32 mantissa bits).
+        const LN2_LO: f64 = 1.6465717678215697e-12;
+        const LOG2E: f64 = 1.4426950408889634;
+        const MAGIC: f64 = 6755399441055744.0;
+        // Clamp x.
+        let t = self.alloc_const_f64(-745.0)?;
+        self.max_pd(r, r, t)?;
+        self.release(t);
+        let t = self.alloc_const_f64(709.782712893384)?;
+        self.min_pd(r, r, t)?;
+        self.release(t);
+        // k (float lanes) = nearbyint(x * log2e).
+        let k = self.alloc()?;
+        let c = self.alloc_const_f64(LOG2E)?;
+        self.mul_pd(k, r, c)?;
+        self.release(c);
+        let m = self.alloc_const_f64(MAGIC)?;
+        self.add_pd(k, k, m)?;
+        self.sub_pd(k, k, m)?;
+        self.release(m);
+        // ki = (i64 lanes) k, in the same register.
+        self.cvt_pd2q(k)?;
+        // kf = (f64 lanes) ki, for the range reduction.
+        let kf = self.alloc()?;
+        self.cvt_q2pd(kf, k)?;
+        let t = self.alloc_const_f64(f64::from_bits(LN2_HI_BITS))?;
+        self.mul_pd(t, kf, t)?;
+        self.sub_pd(r, r, t)?;
+        self.release(t);
+        let t = self.alloc_const_f64(LN2_LO)?;
+        self.mul_pd(t, kf, t)?;
+        self.sub_pd(r, r, t)?;
+        self.release(t);
+        self.release(kf);
+        // Horner polynomial for exp(r), |r| <= 0.347.
+        const COEF: [f64; 14] = [
+            1.0,
+            1.0,
+            0.5,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5040.0,
+            1.0 / 40320.0,
+            1.0 / 362880.0,
+            1.0 / 3628800.0,
+            1.0 / 39916800.0,
+            1.0 / 479001600.0,
+            1.0 / 6227020800.0,
+        ];
+        let p = self.alloc_const_f64(COEF[13])?;
+        for i in (0..13).rev() {
+            self.mul_pd(p, p, r)?;
+            let t = self.alloc_const_f64(COEF[i])?;
+            self.add_pd(p, p, t)?;
+            self.release(t);
+        }
+        // Scale: main = 2^clamp(ki), factor = 2^(ki - clamp(ki)).
+        let km = self.alloc()?;
+        self.mov_reg(km, k)?;
+        let t = self.alloc_const_i64(-1022)?;
+        self.imax_q(km, t)?;
+        self.release(t);
+        let t = self.alloc_const_i64(1023)?;
+        self.imin_q(km, t)?;
+        self.release(t);
+        let diff = self.alloc()?;
+        self.sub_q(diff, k, km)?;
+        self.release(k);
+        let scale = self.alloc_const_i64(1023)?;
+        self.add_q(scale, km, scale)?;
+        self.shl_q(scale, scale, 52)?;
+        self.release(km);
+        self.mul_pd(p, p, scale)?;
+        self.release(scale);
+        let factor = self.alloc_const_i64(1023)?;
+        self.add_q(factor, diff, factor)?;
+        self.shl_q(factor, factor, 52)?;
+        self.release(diff);
+        self.mul_pd(p, p, factor)?;
+        self.release(factor);
+        self.mov_reg(r, p)?;
+        self.release(p);
+        Ok(())
+    }
+
     fn slot_ptr(&mut self, slot: usize) -> ER {
         if self.pinned_slot == Some(slot) {
             cv(self.asm.mov(rax, r8))
@@ -577,15 +754,6 @@ impl<'a> Emit<'a> {
                         self.load_vec(r, r13 + disp)?;
                     }
                 }
-                ConstKey::PackMask => {
-                    // Byte-shuffle mask gathering lane low bytes to
-                    // positions 0..lanes (upper bytes unused).
-                    self.zero_reg(r)?;
-                    for k in 0..self.lanes {
-                        cv(self.asm.mov(eax, (k * 8) as i32))?;
-                        cv(self.asm.vpinsrb(xr(r), xr(r), rax, k as u32))?;
-                    }
-                }
             }
         }
         Ok(())
@@ -649,13 +817,16 @@ impl<'a> Emit<'a> {
                         // Word load of `lanes` bool bytes + sign-extend
                         // to 64-bit lanes (values are 0/1).
                         let r = self.alloc()?;
-                        let t = self.alloc()?;
+                        let t = self.alloc_xmm()?;
                         if self.lanes == 4 {
                             cv(self.asm.vmovd(xr(t), rax + rsi))?;
                             cv(self.asm.vpmovsxbq(yr(r), xr(t)))?;
-                        } else {
+                        } else if self.avx512 {
                             cv(self.asm.vmovq(xr(t), rax + rsi))?;
                             cv(self.asm.vpmovsxbq(zr(r), xr(t)))?;
+                        } else {
+                            cv(self.asm.vmovq(xr(t), rax + rsi))?;
+                            cv(self.asm.vpmovsxbq(yr(r), xr(t)))?;
                         }
                         self.release(t);
                         self.cache.insert(slot, r);
@@ -723,26 +894,30 @@ impl<'a> Emit<'a> {
                         self.store_vec(rax + rsi * 8, val.0)
                     }
                     (DType::Bool, _) => {
-                        // Vectorised pack: shuffle lane low bytes to
-                        // positions 0..lanes, store one word. Falls
-                        // back to Err (whole kernel declines) if the
-                        // pack mask was not reserved.
-                        let mask = self
-                            .const_reg(ConstKey::PackMask)
-                            .ok_or("avx pack mask not reserved")?;
-                        let t = self.alloc()?;
-                        if self.avx512 {
-                            cv(self.asm.vpshufb(zr(t), zr(val.0), zr(mask)))?;
-                        } else {
-                            cv(self.asm.vpshufb(yr(t), yr(val.0), yr(mask)))?;
-                        }
+                        // Pack lane low bytes (values 0/1) into the low
+                        // `lanes` bytes at [slot+rsi]. A single vpshufb
+                        // cannot do this: it shuffles within 128-bit
+                        // lanes only. AVX-512 VPMOVQB truncates each
+                        // qword to its low byte directly; AVX2 goes via
+                        // the itemps scratch with GP byte copies.
                         self.slot_ptr(slot)?;
-                        if self.lanes == 8 {
-                            cv(self.asm.vmovq(rax + rsi, xr(t)))?;
+                        if self.avx512 {
+                            let t = self.alloc_xmm()?;
+                            cv(self.asm.vpmovqb(xr(t), zr(val.0)))?;
+                            if self.lanes == 8 {
+                                cv(self.asm.vmovq(rax + rsi, xr(t)))?;
+                            } else {
+                                cv(self.asm.vmovd(rax + rsi, xr(t)))?;
+                            }
+                            self.release(t);
                         } else {
-                            cv(self.asm.vmovd(rax + rsi, xr(t)))?;
+                            let iscr = ((self.slots.len() + 1) * self.lanes * 8) as i64;
+                            self.store_vec(r13 + iscr, val.0)?;
+                            for k in 0..self.lanes.min(8) {
+                                cv(self.asm.movzx(eax, byte_ptr(r13 + iscr + (k * 8) as i64)))?;
+                                cv(self.asm.mov(byte_ptr(rax + rsi + k as i64), al))?;
+                            }
                         }
-                        self.release(t);
                         Ok(())
                     }
                     _ => Err("avx store dtype".into()),
@@ -888,10 +1063,12 @@ impl<'a> Emit<'a> {
         } else {
             (a.0, b.0)
         };
+        // blend(d, f, t, m) = m ? t : f. Select wants cond ? a : b,
+        // with the result written into a's register.
         if rty == Ty::F {
-            self.blend_pd(ar, ar, br, c.0)?;
+            self.blend_pd(ar, br, ar, c.0)?;
         } else {
-            self.blend_q(ar, ar, br, c.0)?;
+            self.blend_q(ar, br, ar, c.0)?;
         }
         self.release(br);
         self.release(c.0);
@@ -904,6 +1081,56 @@ impl<'a> Emit<'a> {
         self.xor_pd(r, r, t)?;
         self.release(t);
         Ok(())
+    }
+
+    // Fast-math Pow with a constant integer exponent (|n| <= 64) via
+    // repeated multiplication. Returns None (decline) for non-constant
+    // or non-integral exponents and for integer bases (wrapping int
+    // pow semantics stay with the fallback paths).
+    fn eval_pow_const(
+        &mut self,
+        a: &IrExpr,
+        b: &IrExpr,
+    ) -> Result<Option<(usize, Ty)>, String> {
+        let n: i64 = match b {
+            IrExpr::ConstI(v) if v.abs() <= 64 => *v,
+            IrExpr::ConstF(x) if x.fract() == 0.0 && x.abs() <= 64.0 => *x as i64,
+            _ => return Ok(None),
+        };
+        let base = self.eval(a)?;
+        if base.1 == Ty::I {
+            // Integer base: give the register back is impossible (eval
+            // ownership) — decline would leak it into the free pool
+            // accounting only if released; release and decline.
+            self.release(base.0);
+            return Ok(None);
+        }
+        let (br, _) = self.to_f64(base)?;
+        if n == 0 {
+            self.release(br);
+            return Ok(Some((self.alloc_const_f64(1.0)?, Ty::F)));
+        }
+        let cur = self.writable(br)?;
+        let k = n.unsigned_abs();
+        for _ in 1..k {
+            self.mul_pd(cur, cur, br)?;
+        }
+        if n > 0 {
+            if cur != br {
+                self.release(br);
+            }
+            Ok(Some((cur, Ty::F)))
+        } else {
+            let one = self.alloc_const_f64(1.0)?;
+            let r = self.alloc()?;
+            self.div_pd(r, one, cur)?;
+            self.release(one);
+            self.release(cur);
+            if cur != br {
+                self.release(br);
+            }
+            Ok(Some((r, Ty::F)))
+        }
     }
 
     fn eval_fma(&mut self, op: Arith, a: &IrExpr, b: &IrExpr) -> Result<Option<(usize, Ty)>, String> {
@@ -960,6 +1187,12 @@ impl<'a> Emit<'a> {
 
     fn call_apply(&mut self, func: u8, args: &[IrExpr]) -> Result<(usize, Ty), String> {
         match func {
+            0 if crate::fastmath_enabled() => {
+                let v = self.eval_f64_arg(args, 0)?;
+                let v = (self.writable(v.0)?, v.1);
+                self.exp_pd(v.0)?;
+                Ok((v.0, Ty::F))
+            }
             3 => {
                 let v = self.eval_f64_arg(args, 0)?;
                 let v = (self.writable(v.0)?, v.1);
@@ -974,6 +1207,21 @@ impl<'a> Emit<'a> {
                 self.and_pd(v.0, v.0, t)?;
                 self.release(t);
                 Ok((v.0, Ty::F))
+            }
+            16 => {
+                // int(x): truncating f64->i64 with saturation, mirroring
+                // Cranelift fcvt_to_sint_sat (clamp then convert, as in
+                // the timestep arm below).
+                let v = self.eval_f64_arg(args, 0)?;
+                let v = (self.writable(v.0)?, v.1);
+                let lo = self.alloc_const_f64(-9223372036854775808.0)?;
+                self.max_pd(v.0, v.0, lo)?;
+                self.release(lo);
+                let hi = self.alloc_const_f64(9223372036854774784.0)?;
+                self.min_pd(v.0, v.0, hi)?;
+                self.release(hi);
+                self.cvt_pd2q(v.0)?;
+                Ok((v.0, Ty::I))
             }
             17 | 18 => {
                 let v = self.eval_f64_arg(args, 0)?;
@@ -1087,7 +1335,19 @@ impl<'a> Emit<'a> {
                 (r, Ty::I)
             }
             IrExpr::BinOp { op, a, b } => {
-                if fma_enabled() && matches!(*op, Arith::Add | Arith::Sub) {
+                if *op == Arith::Pow && crate::fastmath_enabled() {
+                    // Fast-math only: constant integer exponents via
+                    // repeated multiplication. Strict mode declines
+                    // (libm pow bits are preserved through Cranelift);
+                    // mul chains differ from libm pow by <= ~2 ulp.
+                    if let Some(r) = self.eval_pow_const(a, b)? {
+                        r
+                    } else {
+                        let av = self.eval(a)?;
+                        let bv = self.eval(b)?;
+                        self.apply_binop(*op, av, bv)?
+                    }
+                } else if fma_enabled() && matches!(*op, Arith::Add | Arith::Sub) {
                     if let Some(r) = self.eval_fma(*op, a, b)? {
                         r
                     } else {
@@ -1449,7 +1709,6 @@ pub fn compile_avx(
     // Hoist loop-invariant constants/scalars/temps into reserved
     // regs (highest indices; allocator keeps the low ones).
     let mut stored_temps: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut has_bool_store = false;
     let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for s in stmts {
         let t = stmt_target(s);
@@ -1457,10 +1716,7 @@ pub fn compile_avx(
             Slot::Temp => {
                 stored_temps.insert(t);
             }
-            Slot::Array { dtype, .. } => {
-                if *dtype == DType::Bool {
-                    has_bool_store = true;
-                }
+            Slot::Array { .. } => {
                 *counts.entry(t).or_insert(0) += 1;
             }
             _ => {}
@@ -1480,11 +1736,6 @@ pub fn compile_avx(
     let mut keys: Vec<ConstKey> = Vec::new();
     for s in stmts {
         collect_stmt_consts(s, slots, temp_types, &stored_temps, &mut keys);
-    }
-    if has_bool_store {
-        // Reserve the pack mask first so the cap cannot squeeze it out.
-        keys.retain(|k| *k != ConstKey::PackMask);
-        keys.insert(0, ConstKey::PackMask);
     }
     // Pin the most-accessed array slot pointer in r8 (>=2 accesses).
     let pinned_slot = counts

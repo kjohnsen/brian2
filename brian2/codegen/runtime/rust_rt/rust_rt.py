@@ -1013,7 +1013,9 @@ def _build_program(captured, variables, variable_indices, owner, device):
         ir_vector_prog = builder.compile_statements_ir(
             vector_code.get(None) or [], False
         )
-    except _Unsupported:
+    except _Unsupported as e:
+        if os.environ.get("BRIAN_RUST_JIT_DEBUG"):
+            print(f"brian2-rustrt: IR unsupported: {e}")
         ir_scalar_prog = ir_vector_prog = None
     except Exception:
         if os.environ.get("BRIAN_RUST_JIT_DEBUG"):

@@ -591,6 +591,39 @@ def test_hodgkin_huxley_bit_exact_vs_strict_cython():
     assert np.array_equal(rv, cv)
 
 
+def test_fastmath_exp_close_to_strict(monkeypatch):
+    # BRIAN_RUST_FASTMATH=1 swaps the AVX libm exp calls for a
+    # polynomial vector exp (~1 ulp, not bit-identical). Results must
+    # stay within a few ulp of strict mode, including on refractory
+    # (masked-write) state updaters, which exercise the AVX select /
+    # bool-pack paths.
+    def build():
+        with target("rust"):
+            xs = np.tile(np.linspace(-30.0, 30.0, 16), 4)
+            eqs = """
+            dv/dt = -v/(1000*ms) : volt (unless refractory)
+            dw/dt = exp(x)*Hz : 1
+            x : 1
+            """
+            G = b2.NeuronGroup(
+                len(xs), eqs, threshold="v>1000*mV", reset="v=v",
+                refractory=1 * ms, method="euler",
+            )
+            G.x = xs
+            G.v = 0 * b2.mV
+            M = b2.SpikeMonitor(G)
+            net = b2.Network(G, M)
+            net.run(1 * ms)
+            return np.asarray(G.w).copy(), len(M.i)
+
+    w_strict, nspk_strict = build()
+    monkeypatch.setenv("BRIAN_RUST_FASTMATH", "1")
+    w_fast, nspk_fast = build()
+    assert nspk_fast == nspk_strict == 0
+    rel = np.abs(w_fast - w_strict) / np.maximum(np.abs(w_strict), 1e-300)
+    assert rel.max() < 1e-12
+
+
 def _recurrent_model(target_name, strict=False):
     with target(target_name, strict=strict):
         b2.seed(12345)

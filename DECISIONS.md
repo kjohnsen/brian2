@@ -540,7 +540,37 @@ it by less than run-to-run noise. So on this host Bet A is
 neutral for canonical models, with the expected upside on
 AVX2-only machines (256-bit vs Cranelift's 128-bit) and for
 refractory-heavy shapes at other sizes. HH is unchanged (exp
-declines to scalar libm); see the fast-math exp work below.
+declines to scalar libm); see the fast-math exp section below.
+
+## Fast-math vector exp and Pow (opt-in, `BRIAN_RUST_FASTMATH=1`)
+
+Strict mode keeps libm `exp`/`pow` bit-exact (scalar calls via
+Cranelift; AVX declines those calls). Under `BRIAN_RUST_FASTMATH=1`
+the AVX emitter substitutes a polynomial vector `exp` (range
+reduction k·ln2 hi/lo split, degree-13 Horner, 2^k scale from biased
+exponent bits; ~0 ulp for x ≥ −1, ≤ ~25 ulp at x = −100, inputs
+clamped to [−745, 709.78] so inf/NaN are not preserved) and
+constant-integer-exponent `Pow` via repeated multiplication
+(≤ ~2 ulp from libm `pow`; strict mode keeps libm pow, whose bits
+differ from mul chains even for x²). Results stay deterministic;
+stochastic statistics are unchanged at these error levels.
+
+Numbers (this host): HH rust strict 0.459s → fast-math 0.213s,
+beating default Cython (0.239s) with identical spike counts. The
+canonical gap to Cython (~1.3×) is unaffected (no transcendentals).
+
+Three latent AVX bugs were found and fixed while enabling this
+(they were hidden because refractory state updaters previously
+panicked in the emitter and silently fell back to Cranelift):
+(1) `select_apply` blended with a/b swapped — inverted
+masked writes; (2) the bool-pack store used one `vpshufb`, which
+cannot gather qword low-bytes across 128-bit lanes — replaced by
+`vpmovqb` (AVX-512) / scratch+GP copy (AVX2); (3) several `xr()`
+uses with registers ≥ 16 panicked on AVX-512 — now staged via
+`alloc_xmm`. Also added the missing AVX `int()` arm (func 16,
+saturating clamp + convert, mirroring timestep). AVX compile
+panics are now reported under `BRIAN_RUST_JIT_DEBUG=1` instead of
+being swallowed silently.
 
 ## Build and run
 
@@ -561,7 +591,7 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(26 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
+(27 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
 RK4/exponential-Euler, TimedArray, subgroup, synapse, Hodgkin-Huxley, recurrent
 and small-N cases; ULP agreement vs default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
 `python dev/bench_synapses.py`.

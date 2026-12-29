@@ -1151,6 +1151,17 @@ fn compile_avx_maybe(
             }
             Some((k.addr, k.lanes))
         }
+        Err(e) => {
+            if debug {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<unknown payload>".into());
+                eprintln!("brian2-rustrt: AVX panic: {msg}");
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -3768,6 +3779,15 @@ fn vec2_enabled() -> bool {
 /// AVX2/AVX-512 IR emitter (Bet A). Kill switch: BRIAN_RUST_NO_AVX=1.
 fn avx_enabled() -> bool {
     std::env::var_os("BRIAN_RUST_NO_AVX").is_none()
+}
+
+/// Opt-in fast-math mode (BRIAN_RUST_FASTMATH=1): polynomial
+/// vector `exp` (~1 ulp, not bit-identical to libm) and
+/// constant-exponent `Pow` in the AVX path. Off by default;
+/// strict mode calls libm scalar exp/pow and stays bit-identical
+/// to strict Cython.
+fn fastmath_enabled() -> bool {
+    std::env::var_os("BRIAN_RUST_FASTMATH").is_some()
 }
 
 /// Opt-in FMA contraction for the IR path (BRIAN_RUST_FMA=1). Fusing
