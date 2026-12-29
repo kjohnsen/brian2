@@ -713,3 +713,41 @@ Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
 RK4/exponential-Euler, TimedArray, subgroup, synapse, Hodgkin-Huxley, recurrent
 and small-N cases; ULP agreement vs default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
 `python dev/bench_synapses.py`.
+
+## Expert round 3: methodology, packaging, profiles (2026-12-29)
+
+Corrections accepted and applied:
+- Benchmarks equalized: rust parallel pinned at 9 workers + main
+  = 10 threads vs standalone omp=10; standalone timed with long
+  baked durations (startup amortized <1%) instead of rescaling
+  short binaries; math modes labeled (standalone is
+  -O3 -ffast-math -march=native by default).
+- Release build drops -C target-cpu=native (portable wheels;
+  runtime cpuid + host JIT cover SIMD). Cost measured: canonical
+  parallel 0.21 -> 0.24s (compaction glue autovec), serial
+  unchanged. abi3 wheel collapsing and separate brian2-rustrt
+  packaging noted as packaging-milestone work.
+- NumPy fallback is now loud (logger.warning once per template)
+  instead of silent inside hot loops.
+- Session resolution audit: no id()-keyed maps remain; equality
+  scan + generation-stamped per-instance cache.
+
+Profiles:
+- Cleo (rust): ~67% Brian2-core caching._hashable (Scope
+  get_state), target-independent; Rust kernels negligible, no
+  fallbacks observed. Multi-step runner would not fix Cleo.
+- HH 5k strict: scalar libm exp-bound (ablation: NO_VEC2/FMA
+  neutral; FASTMATH poly exp 0.223s beats Cython 0.258s).
+  SLEEF u10 declined for strict (not bit-exact vs glibc); our
+  AVX poly exp under FASTMATH already covers the opt-in niche.
+
+test_spikegenerator_rounding_long failed once in the full-suite
+soak under heavy concurrent load; passes isolated (plugin),
+full-file xdist, and at 200k scale — recorded as non-reproducing
+flake pending recurrence.
+
+Revised order: (1) temp-register persistence in AVX emitter
+(scoped: non-exp-bound models; HH gain expected small),
+(2) multi-step Rust loop runner (burst steps between Python
+breakpoints; synapses/COBA dispatch), (3) parallel direct
+emission polish.
