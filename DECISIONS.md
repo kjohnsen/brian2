@@ -542,6 +542,33 @@ AVX2-only machines (256-bit vs Cranelift's 128-bit) and for
 refractory-heavy shapes at other sizes. HH is unchanged (exp
 declines to scalar libm); see the fast-math exp section below.
 
+## Vectorized thresholder; materialized temps in the AVX emitter
+
+The `threshold` template now passes the same vector gate as
+`stateupdate` (Cranelift F64X2 and AVX). Spike-firing models gained
+the most: canonical 100k LIF+refractory rust-vs-Cython gap narrowed
+from ~0.035s to ~0.015s (20 ms segments; no-spike models already
+favored rust). The AVX emitter learned materialized-temp stores
+(the threshold template's `_cond` scratch): buffer store plus a
+mat-array store via a newly staged `mat_ptrs` register (SysV only;
+Windows declines mat programs as before). Supported mat dtypes:
+F64/I64/U64/Bool. Parity holds under AVX, NO_AVX (vec2) and
+NO_VEC2 (scalar IR) configurations.
+
+## Cleo (all-optical tutorial) benchmark
+
+`dev/bench_cleo.py` replicates the Cleo all-optical tutorial
+(200 LIF neurons, GCaMP6f imaging, vfChrimson opsin, 2P laser via
+LatencyIOProcessor, dt=0.5 ms, 1000 ms) across targets: spikes
+bit-identical across cython/numpy/rust; dFF within 9e-15 of default
+Cython (same as NumPy's own deviation). Wall time: rust 14.9s ≈
+NumPy 15.1s ≪ Cython 35.4s. At tutorial scale the run is dominated
+by Cleo's per-chunk Python work (`Scope.get_state()` →
+Brian2 variable-subexpression caching), which is target-independent;
+Cython additionally pays per-chunk codegen setup. Span sessions do
+not engage under Cleo's chunked io_processor runs. Working well
+with Cleo = correct results and no per-chunk recompilation penalty.
+
 ## Fast-math vector exp and Pow (opt-in, `BRIAN_RUST_FASTMATH=1`)
 
 Strict mode keeps libm `exp`/`pow` bit-exact (scalar calls via

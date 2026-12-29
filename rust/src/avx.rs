@@ -213,6 +213,7 @@ struct Emit<'a> {
     has_dq: bool,
     slots: &'a [Slot],
     temp_tys: Vec<Option<Ty>>,
+    mat_dtypes: Vec<Option<crate::DType>>,
     free: Vec<usize>,
     // Loop-invariant constants/scalar broadcasts hoisted into
     // reserved physical registers (materialised in the prologue).
@@ -865,10 +866,47 @@ impl<'a> Emit<'a> {
                 self.temp_tys[slot] = Some(val.1);
                 let disp = (slot * self.lanes * 8) as i64;
                 if val.1 == Ty::F {
-                    self.store_vec(r12 + disp, val.0)
+                    self.store_vec(r12 + disp, val.0)?;
                 } else {
-                    self.store_vec(r13 + disp, val.0)
+                    self.store_vec(r13 + disp, val.0)?;
                 }
+                if let Some(mdt) = self.mat_dtypes[slot] {
+                    // Mirror the Cranelift path: also write the
+                    // materialized array at [mat_ptrs[slot] + idx*es]
+                    // (rdx holds mat_ptrs on SysV) when bound.
+                    cv(self.asm.mov(rax, rdx + (slot * 8) as i64))?;
+                    let mut done = self.asm.create_label();
+                    cv(self.asm.cmp(rax, 0))?;
+                    cv(self.asm.je(done))?;
+                    match (mdt, val.1) {
+                        (crate::DType::Bool, _) => {
+                            if self.avx512 {
+                                let t = self.alloc_xmm()?;
+                                cv(self.asm.vpmovqb(xr(t), zr(val.0)))?;
+                                if self.lanes == 8 {
+                                    cv(self.asm.vmovq(rax + rsi, xr(t)))?;
+                                } else {
+                                    cv(self.asm.vmovd(rax + rsi, xr(t)))?;
+                                }
+                                self.release(t);
+                            } else {
+                                let iscr = ((self.slots.len() + 1) * self.lanes * 8) as i64;
+                                self.store_vec(r13 + iscr, val.0)?;
+                                for k in 0..self.lanes.min(8) {
+                                    cv(self.asm.movzx(eax, byte_ptr(r13 + iscr + (k * 8) as i64)))?;
+                                    cv(self.asm.mov(byte_ptr(rax + rsi + k as i64), al))?;
+                                }
+                            }
+                        }
+                        (crate::DType::F64, Ty::F) => self.store_vec(rax + rsi * 8, val.0)?,
+                        (crate::DType::I64 | crate::DType::U64, Ty::I | Ty::B) => {
+                            self.store_vec(rax + rsi * 8, val.0)?
+                        }
+                        _ => return Err("avx mat store dtype".into()),
+                    }
+                    cv(self.asm.set_label(&mut done))?;
+                }
+                Ok(())
             }
             Slot::Array { dtype, index_slot, .. } => {
                 if *index_slot >= 0 {
@@ -1335,7 +1373,29 @@ impl<'a> Emit<'a> {
                 (r, Ty::I)
             }
             IrExpr::BinOp { op, a, b } => {
-                if *op == Arith::Pow && crate::fastmath_enabled() {
+                if *op == Arith::Div && crate::fastmath_enabled() {
+                    // Fast-math only: x / const -> x * (1/const). A zmm
+                    // divpd costs ~4-8x a mulpd; default (-ffast-math)
+                    // Cython makes the same substitution. ~1 ulp diff.
+                    let recip = match b.as_ref() {
+                        IrExpr::ConstF(c) if *c != 0.0 && c.is_finite() => Some(1.0 / *c),
+                        IrExpr::ConstI(v) if *v != 0 => Some(1.0 / *v as f64),
+                        _ => None,
+                    };
+                    if let Some(rc) = recip {
+                        let av = self.eval(a)?;
+                        let (ar, _) = self.to_f64(av)?;
+                        let cr = self.alloc_const_f64(rc)?;
+                        let ar = self.writable(ar)?;
+                        self.mul_pd(ar, ar, cr)?;
+                        self.release(cr);
+                        (ar, Ty::F)
+                    } else {
+                        let av = self.eval(a)?;
+                        let bv = self.eval(b)?;
+                        self.apply_binop(*op, av, bv)?
+                    }
+                } else if *op == Arith::Pow && crate::fastmath_enabled() {
                     // Fast-math only: constant integer exponents via
                     // repeated multiplication. Strict mode declines
                     // (libm pow bits are preserved through Cranelift);
@@ -1649,6 +1709,8 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
         cv(e.asm.mov(r12, rdx))?; // ftemps
         cv(e.asm.mov(rbx, rsi))?; // slot_ptrs
         cv(e.asm.mov(r11, rdi))?; // len
+        // mat_ptrs was at [rsp+8] at entry; 4 pushes moved rsp by 32.
+        cv(e.asm.mov(rdx, rsp + 40))?;
     }
     let mut top = e.asm.create_label();
     let mut exit = e.asm.create_label();
@@ -1691,10 +1753,24 @@ pub fn compile_avx(
     mat_dtypes: &[Option<crate::DType>],
 ) -> Option<AvxKernel> {
     if mat_dtypes.iter().any(|m| m.is_some()) {
-        if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
-            eprintln!("brian2-rustrt: AVX declined: materialized temps");
+        // Materialized temps (e.g. the threshold template's _cond
+        // scratch) are supported on SysV targets for the common
+        // dtypes (buffer store + mat-array store, mirroring the
+        // Cranelift path). Windows declines: its mat_ptrs stack slot
+        // is not staged into a register.
+        let supported = !cfg!(target_os = "windows")
+            && mat_dtypes.iter().flatten().all(|d| {
+                matches!(
+                    d,
+                    crate::DType::F64 | crate::DType::I64 | crate::DType::U64 | crate::DType::Bool
+                )
+            });
+        if !supported {
+            if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+                eprintln!("brian2-rustrt: AVX declined: materialized temps");
+            }
+            return None;
         }
-        return None;
     }
     let cpu = match detect() {
         Some(c) => c,
@@ -1759,6 +1835,7 @@ pub fn compile_avx(
         has_dq: cpu.has_dq,
         slots,
         temp_tys: temp_types.to_vec(),
+        mat_dtypes: mat_dtypes.to_vec(),
         free: (0..nregs).rev().filter(|r| !reserved.contains(r)).collect(),
         const_regs,
         pinned_slot,

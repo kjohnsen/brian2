@@ -1195,9 +1195,10 @@ class RustCodeObject(CodeObject):
             device.rand_buffer_index,
             device.randn_buffer,
             device.randn_buffer_index,
-            # Vec2 currently pays off for stateupdate loops; the
-            # threshold template's scalarized compares do not.
-            self.template_name == "stateupdate",
+            # Vector kernels (Cranelift F64X2 and the AVX emitter)
+            # pay off for stateupdate and threshold loops, which both
+            # iterate the full range domain.
+            self.template_name in ("stateupdate", "threshold"),
             built.ir_scalar_prog,
             built.ir_vector_prog,
         )
