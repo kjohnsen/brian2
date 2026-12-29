@@ -304,6 +304,44 @@ cython ~0.13s steady — ~1.9x ahead of numpy synapses, within ~15% of
 Cython, with no compile time. Span vs per-op is a wash here (queue
 calls dominate dispatch at this event rate).
 
+## Milestone 3: F64X2 vectorized stateupdate kernels
+
+Cranelift 0.130 on x86 accepts F64X2/I64X2 arithmetic, splat, lane
+extract/insert, fabs/fmin/fmax and fcvt_from_sint, but not much else:
+vector fcmp and vector select have no lowering (they panic inside
+Cranelift), fcvt_to_sint on vectors is unsupported, vector srem
+panics, and f64x4 is rejected outright. Vector immediates must be
+built as splat(scalar iconst) — a bare vector iconst trips a verifier
+unreachable. The vec2 translator mode therefore: processes two
+elements per iteration over pure-arithmetic bodies with contiguous
+f64/i64 accesses (other dtypes via per-lane scalar loads/stores),
+scalarizes float compares and selects per lane, inlines timestep()
+with lane-scalarized casts, and returns Err (caught, with
+catch_unwind as backstop) for everything else — gathers, libcalls
+other than sqrt/fabs/timestep, conditional stores/jumps, int
+mod/div. Vec2 currently runs only for the stateupdate template: on
+the bench models its scalarized threshold compares cost more than
+they save. The odd tail element runs on the existing scalar JIT
+kernel via pos_offset. BRIAN_RUST_NO_VEC2=1 disables vec2.
+
+Enabling change in the Python builder: vector-mode Compare/BoolOp/
+IfExp lowering is now branchless (direct cmp / band / bor / select)
+instead of jump-based, except when rand()/randn() appears in a
+position short-circuit jumps would skip — there the jump lowering
+(and thus Cython-identical draw order) is preserved. Scalar-mode
+lowering is unchanged. The VM and both JIT translators learned
+Band/Bor/Select (previously columnar-only and unexecutable).
+
+Measured (interleaved A/B, same process): stateupdate-only kernels
+gain 1.30x (euler linear), 1.49x (rk4 linear), 1.64x (rk4 cubic,
+100k neurons); full rk4+refractory model at 100k gains 15%; the
+euler bench model gains 13% at N=10k and loses ~3% at N=100k
+(memory-bound, accepted). One expensive lesson: vec2 array offsets
+are in elements — multiplying by 2*elem_size double-counted the
+lane stride, silently skipping every second pair and writing past
+array ends (heap corruption). Covered now by odd-N and on/off
+equivalence tests; all 19 parity tests pass with vec2 active.
+
 ## Build and run
 
 ```sh
@@ -323,7 +361,7 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(17 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
+(19 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
 RK4/exponential-Euler, TimedArray, subgroup and synapse cases; ULP agreement vs
 default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
 `python dev/bench_synapses.py`.

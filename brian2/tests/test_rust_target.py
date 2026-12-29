@@ -259,6 +259,53 @@ def test_unsupported_function_falls_back_per_operation():
 
 
 @requires_strict_cython
+def test_vec2_odd_n_bit_exact_vs_strict_cython():
+    # Odd N exercises the vec2 kernel's scalar tail element.
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                101, "dv/dt = (-v + 2.0)/(10*ms) : 1\nw : 1",
+                threshold="v>1.5", reset="v=0", refractory=5 * ms, method="rk4",
+            )
+            G.v = np.linspace(0, 2, 101)
+            M = b2.SpikeMonitor(G)
+            S = b2.StateMonitor(G, "v", record=True)
+            net = b2.Network(G, M, S)
+            net.run(20 * ms)
+            return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+    ri, rt, rv = build("rust")
+    ci, ct, cv = build("cython", strict=True)
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+def test_vec2_matches_scalar(monkeypatch):
+    # Vec2 on/off must be bit-identical (the toggle is read per execute).
+    def build():
+        with target("rust"):
+            G = b2.NeuronGroup(
+                1000, "dv/dt = (-v*(v-0.5)*(v-1.0))/(10*ms) : 1\n"
+                "dw/dt = (v - w)/(5*ms) : 1",
+                threshold="v>1.5", reset="v=0", refractory=5 * ms, method="rk4",
+            )
+            G.v = np.linspace(0, 2, 1000)
+            M = b2.SpikeMonitor(G)
+            net = b2.Network(G, M)
+            net.run(20 * ms)
+            return np.asarray(M.i), np.asarray(M.t), np.asarray(G.v).copy()
+
+    monkeypatch.delenv("BRIAN_RUST_NO_VEC2", raising=False)
+    on = build()
+    monkeypatch.setenv("BRIAN_RUST_NO_VEC2", "1")
+    off = build()
+    for a, b in zip(on, off):
+        assert np.array_equal(a, b)
+
+
+@requires_strict_cython
 def test_large_n_parallel_bit_exact(monkeypatch):
     # N above the parallel-dispatch threshold: disjoint domain chunks run
     # on worker threads; results must stay bit-identical to Cython.

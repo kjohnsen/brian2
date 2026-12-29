@@ -313,6 +313,9 @@ struct Program {
     mat_dtypes: Vec<Option<DType>>,
     jit_scalar: Option<JitCompiled>,
     jit_vector: Option<JitCompiled>,
+    // Optional F64X2/I64X2 vectorized version of the vector program
+    // (range domains only); see compile_jit_program's `vec2` mode.
+    jit_vector2: Option<JitCompiled>,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
@@ -533,6 +536,7 @@ fn compile_program(
     rand_buffer_index: &Bound<'_, PyAny>,
     randn_buffer: &Bound<'_, PyAny>,
     randn_buffer_index: &Bound<'_, PyAny>,
+    vec2_ok: bool,
 ) -> PyResult<Program> {
     let (rand_ptr, dt1, size) = array_ptr(rand_buffer)?;
     let (rand_idx, dt2, _) = array_ptr(rand_buffer_index)?;
@@ -598,7 +602,7 @@ fn compile_program(
     }
     let jit_debug = std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some();
     let jit_scalar = if jit_ok {
-        match compile_jit_program(&scalar_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v) {
+        match compile_jit_program(&scalar_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, false) {
             Ok(j) => Some(j),
             Err(e) => {
                 if jit_debug {
@@ -614,11 +618,40 @@ fn compile_program(
         None
     };
     let jit_vector = if jit_ok {
-        match compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v) {
+        match compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, false) {
             Ok(j) => Some(j),
             Err(e) => {
                 if jit_debug {
                     eprintln!("brian2-rustrt: vector JIT bailed: {e}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Optional F64X2 version of the vector program. The translator
+    // rejects (Err) or panics (caught here) on constructs Cranelift
+    // cannot vectorize; any failure simply leaves the scalar paths.
+    let jit_vector2 = if jit_ok && vec2_ok && spec_v == DomainSpec::Range {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v, true)
+        })) {
+            Ok(Ok(j)) => {
+                if jit_debug {
+                    eprintln!("brian2-rustrt: vec2 JIT compiled");
+                }
+                Some(j)
+            }
+            Ok(Err(e)) => {
+                if jit_debug {
+                    eprintln!("brian2-rustrt: vec2 JIT bailed: {e}");
+                }
+                None
+            }
+            Err(_) => {
+                if jit_debug {
+                    eprintln!("brian2-rustrt: vec2 JIT panicked, falling back");
                 }
                 None
             }
@@ -651,6 +684,7 @@ fn compile_program(
         mat_dtypes: mat_dtypes_v,
         jit_scalar,
         jit_vector,
+        jit_vector2,
         vector_parallel_ok,
     })
 }
@@ -1094,10 +1128,23 @@ impl Program {
                     state.sp -= argc;
                     state.push(v);
                 }
-                Instr::Band
-                | Instr::Bor
-                | Instr::Select
-                | Instr::BinOpSlotL { .. }
+                Instr::Band => {
+                    let b = state.pop();
+                    let a = state.pop();
+                    state.push(Value::B(a.to_bool() && b.to_bool()));
+                }
+                Instr::Bor => {
+                    let b = state.pop();
+                    let a = state.pop();
+                    state.push(Value::B(a.to_bool() || b.to_bool()));
+                }
+                Instr::Select => {
+                    let e = state.pop();
+                    let t = state.pop();
+                    let c = state.pop();
+                    state.push(if c.to_bool() { t } else { e });
+                }
+                Instr::BinOpSlotL { .. }
                 | Instr::BinOpSlotR { .. }
                 | Instr::CmpSlotL { .. }
                 | Instr::CmpSlotR { .. }
@@ -1376,6 +1423,61 @@ impl Program {
             Domain::I64(p, _) => *p as i64,
         };
         let rand_state = &self.rand as *const RandState as i64;
+        let n_dom = state.domain.len();
+        let parallel_will_run = vector_jit.is_some()
+            && self.vector_parallel_ok
+            && state.domain_is_range
+            && n_dom >= PAR_MIN
+            && cached_parallelism() > 1
+            && parallel_enabled();
+        let use_vec2 = !parallel_will_run
+            && mat_ok
+            && vec2_enabled()
+            && self.jit_vector2.is_some()
+            && state.domain_is_range
+            && n_dom >= 2;
+        if use_vec2 {
+            // Vec2 path: scalar phase via the VM (once per execute),
+            // synced into both temp layouts; the vectorized kernel
+            // handles the even prefix, the scalar JIT the odd tail.
+            self.run_prog(&self.scalar_prog, &mut state, py, true)?;
+            let mut ftemps2 = vec![0.0f64; 2 * nslots];
+            let mut itemps2 = vec![0i64; 2 * nslots];
+            self.sync_state_to_buffers_vec2(&state, &mut ftemps2, &mut itemps2);
+            self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
+            let jit2 = self.jit_vector2.as_ref().unwrap();
+            call_jit_addr(
+                jit2.func_addr,
+                rand_state,
+                (n_dom & !1) as i64,
+                0,
+                &slot_ptrs,
+                &mut ftemps2,
+                &mut itemps2,
+                domain_ptr,
+                &mat_ptrs,
+            );
+            draw_error_check()?;
+            if n_dom % 2 == 1 {
+                if let Some(jit) = vector_jit {
+                    call_jit_addr(
+                        jit.func_addr,
+                        rand_state,
+                        1,
+                        (n_dom - 1) as i64,
+                        &slot_ptrs,
+                        &mut ftemps,
+                        &mut itemps,
+                        domain_ptr,
+                        &mat_ptrs,
+                    );
+                    draw_error_check()?;
+                } else {
+                    state.pos = n_dom - 1;
+                    self.run_prog(&self.vector_prog, &mut state, py, false)?;
+                }
+            }
+        } else {
         if let Some(jit) = scalar_jit {
             call_jit_addr(
                 jit.func_addr,
@@ -1426,6 +1528,7 @@ impl Program {
         for pos in 0..n {
             state.pos = pos;
             self.run_prog(&self.vector_prog, &mut state, py, false)?;
+        }
         }
         }
         if let Some(c) = &compact {
@@ -1920,6 +2023,17 @@ fn cty(ty: Ty) -> Type {
     }
 }
 
+fn cty_mode(ty: Ty, vec2: bool) -> Type {
+    if vec2 {
+        match ty {
+            Ty::F => ctypes::F64X2,
+            _ => ctypes::I64X2,
+        }
+    } else {
+        cty(ty)
+    }
+}
+
 fn binop_result_ty(op: Arith, a: Ty, b: Ty) -> Ty {
     if op == Arith::Div {
         Ty::F
@@ -2138,6 +2252,27 @@ fn simulate(
                     stack.push(Ty::F);
                     cur += 1;
                 }
+                Instr::Band | Instr::Bor => {
+                    pop_ty!();
+                    pop_ty!();
+                    stack.push(Ty::B);
+                    cur += 1;
+                }
+                Instr::Select => {
+                    let e = pop_ty!();
+                    let t = pop_ty!();
+                    pop_ty!();
+                    stack.push(
+                        if t == Ty::F || e == Ty::F {
+                            Ty::F
+                        } else if t == Ty::I || e == Ty::I {
+                            Ty::I
+                        } else {
+                            Ty::B
+                        },
+                    );
+                    cur += 1;
+                }
                 _ => return Err("unsupported instruction for JIT".into()),
             }
         }
@@ -2196,6 +2331,11 @@ struct Translator<'a, 'b> {
     bcx: FunctionBuilder<'b>,
     slots: &'a [Slot],
     spec: DomainSpec,
+    // F64X2/I64X2 two-lanes-per-iteration mode (range domains only):
+    // values are vectors, temps use a 16-byte stride, float compares
+    // and selects are scalarized per lane, and unsupported constructs
+    // return Err so the caller falls back to the scalar paths.
+    vec2: bool,
     frefs: &'a std::collections::HashMap<String, FuncRef>,
     mat_dtypes: &'a [Option<DType>],
     p_len: IrValue,
@@ -2223,6 +2363,33 @@ impl<'a, 'b> Translator<'a, 'b> {
     }
     fn fconst(&mut self, x: f64) -> IrValue {
         self.bcx.ins().f64const(x)
+    }
+    fn lane_ty(&self, ty: Ty) -> Type {
+        cty_mode(ty, self.vec2)
+    }
+    // Broadcast a scalar value to both lanes in vec2 mode; identity
+    // in scalar mode.
+    fn splat1(&mut self, v: IrValue, ty: Ty) -> IrValue {
+        if self.vec2 {
+            let lt = self.lane_ty(ty);
+            self.bcx.ins().splat(lt, v)
+        } else {
+            v
+        }
+    }
+    fn zero_i(&mut self) -> IrValue {
+        self.viconst(0)
+    }
+    // Integer constant in the current lane mode. Vector immediates
+    // must be built as splat(scalar iconst): a bare iconst with a
+    // vector type is rejected by the Cranelift verifier.
+    fn viconst(&mut self, v: i64) -> IrValue {
+        if self.vec2 {
+            let s = self.iconst(v);
+            self.bcx.ins().splat(ctypes::I64X2, s)
+        } else {
+            self.iconst(v)
+        }
     }
     fn slot_ptr(&mut self, slot: usize) -> IrValue {
         self.slot_ptr_vals[slot]
@@ -2260,6 +2427,11 @@ impl<'a, 'b> Translator<'a, 'b> {
             Slot::Array { index_slot, .. } => *index_slot,
             _ => -1,
         };
+        if self.vec2 && index_slot >= 0 {
+            // Vec2 loads/stores are contiguous only; index-array
+            // gathers are left to the scalar paths.
+            return Err("vec2 gather".into());
+        }
         if index_slot >= 0 {
             let islot = index_slot as usize;
             let idtype = match &self.slots[islot] {
@@ -2284,7 +2456,10 @@ impl<'a, 'b> Translator<'a, 'b> {
     fn to_f64(&mut self, v: (IrValue, Ty)) -> IrValue {
         match v.1 {
             Ty::F => v.0,
-            _ => self.bcx.ins().fcvt_from_sint(ctypes::F64, v.0),
+            _ => {
+                let lt = self.lane_ty(Ty::F);
+                self.bcx.ins().fcvt_from_sint(lt, v.0)
+            }
         }
     }
     fn to_i64(&mut self, v: (IrValue, Ty)) -> IrValue {
@@ -2373,12 +2548,13 @@ impl<'a, 'b> Translator<'a, 'b> {
 
     fn const_ir(&mut self, v: Value) -> (IrValue, Ty) {
         match v {
-            Value::F(x) => (self.bcx.ins().f64const(x), Ty::F),
-            Value::I(x) => (self.bcx.ins().iconst(ctypes::I64, x), Ty::I),
-            Value::B(b) => (
-                self.bcx.ins().iconst(ctypes::I64, if b { 1 } else { 0 }),
-                Ty::B,
-            ),
+            Value::F(x) => {
+                let s = self.fconst(x);
+                let s = self.splat1(s, Ty::F);
+                (s, Ty::F)
+            }
+            Value::I(x) => (self.viconst(x), Ty::I),
+            Value::B(b) => (self.viconst(if b { 1 } else { 0 }), Ty::B),
         }
     }
 
@@ -2401,9 +2577,67 @@ impl<'a, 'b> Translator<'a, 'b> {
             Info::Const(v) => Ok(self.const_ir(v)),
             Info::Scalar(dt) => {
                 let base = self.slot_ptr(slot);
-                self.load_typed(base, dt)
+                let (v, ty) = self.load_typed(base, dt)?;
+                let v = self.splat1(v, ty);
+                Ok((v, ty))
             }
             Info::Arr(dt) => {
+                if self.vec2 {
+                    // Contiguous two-lane load (eff_index rejects
+                    // gathers in vec2 mode). Native vector loads for
+                    // f64/i64 slots; per-lane scalar loads otherwise
+                    // (bool/int32/float32 arrays).
+                    let eff = self.eff_index(slot)?;
+                    let base = self.slot_ptr(slot);
+                    match dt {
+                        DType::F64 => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let off = self.bcx.ins().imul(eff, sz);
+                            let addr = self.bcx.ins().iadd(base, off);
+                            let v =
+                                self.bcx.ins().load(ctypes::F64X2, MemFlags::new(), addr, 0);
+                            return Ok((v, Ty::F));
+                        }
+                        DType::I64 | DType::U64 => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let off = self.bcx.ins().imul(eff, sz);
+                            let addr = self.bcx.ins().iadd(base, off);
+                            let v =
+                                self.bcx.ins().load(ctypes::I64X2, MemFlags::new(), addr, 0);
+                            return Ok((v, Ty::I));
+                        }
+                        _ => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let mut acc: Option<(IrValue, Ty)> = None;
+                            for lane in 0..2u8 {
+                                let idx = if lane == 0 {
+                                    eff
+                                } else {
+                                    let one = self.iconst(1);
+                                    self.bcx.ins().iadd(eff, one)
+                                };
+                                let off = self.bcx.ins().imul(idx, sz);
+                                let addr = self.bcx.ins().iadd(base, off);
+                                let (lv, ty) = self.load_typed(addr, dt)?;
+                                acc = Some(match acc {
+                                    None => {
+                                        let z = if ty == Ty::F {
+                                            let z0 = self.fconst(0.0);
+                                            self.splat1(z0, Ty::F)
+                                        } else {
+                                            self.zero_i()
+                                        };
+                                        (self.bcx.ins().insertlane(z, lv, lane), ty)
+                                    }
+                                    Some((a, ty)) => {
+                                        (self.bcx.ins().insertlane(a, lv, lane), ty)
+                                    }
+                                });
+                            }
+                            return Ok(acc.unwrap());
+                        }
+                    }
+                }
                 let eff = self.eff_index(slot)?;
                 let base = self.slot_ptr(slot);
                 let sz = self.iconst(dtype_elem_size(dt));
@@ -2414,6 +2648,14 @@ impl<'a, 'b> Translator<'a, 'b> {
             Info::Temp => {
                 let ty = self.temp_tys[slot].ok_or("temp load without type")?;
                 let base = if ty == Ty::F { self.p_ftemps } else { self.p_itemps };
+                if self.vec2 {
+                    let lt = self.lane_ty(ty);
+                    let v = self
+                        .bcx
+                        .ins()
+                        .load(lt, MemFlags::new(), base, (slot * 16) as i32);
+                    return Ok((v, ty));
+                }
                 let v = self
                     .bcx
                     .ins()
@@ -2440,9 +2682,10 @@ impl<'a, 'b> Translator<'a, 'b> {
             Info::Temp => {
                 self.temp_tys[slot] = Some(val.1);
                 let base = if val.1 == Ty::F { self.p_ftemps } else { self.p_itemps };
+                let tstride = if self.vec2 { 16 } else { 8 };
                 self.bcx
                     .ins()
-                    .store(MemFlags::new(), val.0, base, (slot * 8) as i32);
+                    .store(MemFlags::new(), val.0, base, (slot * tstride) as i32);
                 if let Some(mdt) = self.mat_dtypes[slot] {
                     let zero = self.iconst(0);
                     let bases = self.p_mat_ptrs;
@@ -2461,17 +2704,82 @@ impl<'a, 'b> Translator<'a, 'b> {
                     let sz = self.iconst(dtype_elem_size(mdt));
                     let off = self.bcx.ins().imul(gpos, sz);
                     let addr = self.bcx.ins().iadd(mptr, off);
-                    self.cast_store(addr, mdt, val)?;
+                    if self.vec2 {
+                        // Materialize per lane with scalar stores.
+                        for lane in 0..2u8 {
+                            let lanep = self.bcx.ins().extractlane(val.0, lane);
+                            let addr_l = if lane == 0 {
+                                addr
+                            } else {
+                                let one = self.iconst(1);
+                                let gpos1 = self.bcx.ins().iadd(gpos, one);
+                                let off1 = self.bcx.ins().imul(gpos1, sz);
+                                self.bcx.ins().iadd(mptr, off1)
+                            };
+                            self.cast_store(addr_l, mdt, (lanep, val.1))?;
+                        }
+                    } else {
+                        self.cast_store(addr, mdt, val)?;
+                    }
                     self.bcx.ins().jump(join, &[]);
                     self.bcx.switch_to_block(join);
                 }
                 Ok(())
             }
             Info::Scalar(dt) => {
+                if self.vec2 {
+                    // Per-element writes to scalar variables have no
+                    // sound two-lane meaning; keep them scalar.
+                    return Err("vec2 scalar store".into());
+                }
                 let base = self.slot_ptr(slot);
                 self.cast_store(base, dt, val)
             }
             Info::Arr(dt) => {
+                if self.vec2 {
+                    let eff = self.eff_index(slot)?;
+                    let base = self.slot_ptr(slot);
+                    match (dt, val.1) {
+                        (DType::F64, Ty::F) => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let off = self.bcx.ins().imul(eff, sz);
+                            let addr = self.bcx.ins().iadd(base, off);
+                            self.bcx.ins().store(MemFlags::new(), val.0, addr, 0);
+                        }
+                        (DType::F64, _) => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let off = self.bcx.ins().imul(eff, sz);
+                            let addr = self.bcx.ins().iadd(base, off);
+                            let x =
+                                self.bcx.ins().fcvt_from_sint(ctypes::F64X2, val.0);
+                            self.bcx.ins().store(MemFlags::new(), x, addr, 0);
+                        }
+                        (DType::I64 | DType::U64, Ty::I | Ty::B) => {
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            let off = self.bcx.ins().imul(eff, sz);
+                            let addr = self.bcx.ins().iadd(base, off);
+                            self.bcx.ins().store(MemFlags::new(), val.0, addr, 0);
+                        }
+                        _ => {
+                            // Per-lane scalar stores with full cast
+                            // semantics (bool/narrow/float->int slots).
+                            let sz = self.iconst(dtype_elem_size(dt));
+                            for lane in 0..2u8 {
+                                let lanep = self.bcx.ins().extractlane(val.0, lane);
+                                let idx = if lane == 0 {
+                                    eff
+                                } else {
+                                    let one = self.iconst(1);
+                                    self.bcx.ins().iadd(eff, one)
+                                };
+                                let off = self.bcx.ins().imul(idx, sz);
+                                let addr = self.bcx.ins().iadd(base, off);
+                                self.cast_store(addr, dt, (lanep, val.1))?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 let eff = self.eff_index(slot)?;
                 let base = self.slot_ptr(slot);
                 let sz = self.iconst(dtype_elem_size(dt));
@@ -2497,11 +2805,17 @@ impl<'a, 'b> Translator<'a, 'b> {
                 Arith::Mul => self.bcx.ins().fmul(x, y),
                 Arith::Div => self.bcx.ins().fdiv(x, y),
                 Arith::Pow => {
+                    if self.vec2 {
+                        return Err("vec2 pow".into());
+                    }
                     let f = *self.frefs.get("pow").ok_or("no pow symbol")?;
                     let c = self.bcx.ins().call(f, &[x, y]);
                     self.bcx.inst_results(c)[0]
                 }
                 Arith::Mod => {
+                    if self.vec2 {
+                        return Err("vec2 float mod".into());
+                    }
                     let q = self.bcx.ins().fdiv(x, y);
                     let fl = self.bcx.ins().floor(q);
                     let prod = self.bcx.ins().fmul(y, fl);
@@ -2515,6 +2829,9 @@ impl<'a, 'b> Translator<'a, 'b> {
                 Arith::Sub => self.bcx.ins().isub(a.0, b.0),
                 Arith::Mul => self.bcx.ins().imul(a.0, b.0),
                 Arith::Mod => {
+                    if self.vec2 {
+                        return Err("vec2 int mod".into());
+                    }
                     // Euclidean modulo: ((a % b) + b) % b, truncating srem.
                     let r0 = self.bcx.ins().srem(a.0, b.0);
                     let r1 = self.bcx.ins().iadd(r0, b.0);
@@ -2527,6 +2844,29 @@ impl<'a, 'b> Translator<'a, 'b> {
     }
 
     fn cmp_ir(&mut self, op: Cmp, a: (IrValue, Ty), b: (IrValue, Ty)) -> (IrValue, Ty) {
+        if self.vec2 {
+            if a.1 == Ty::I && b.1 == Ty::I {
+                // Native vector icmp, normalized to 0/1 lanes.
+                let c = self.bcx.ins().icmp(int_cc(op), a.0, b.0);
+                let one = self.viconst(1);
+                let v = self.bcx.ins().band(c, one);
+                return (v, Ty::B);
+            }
+            // Vector fcmp has no x86 lowering in Cranelift 0.130;
+            // scalarize per lane (extract, scalar fcmp, insert).
+            let x = self.to_f64(a);
+            let y = self.to_f64(b);
+            let cc = float_cc(op);
+            let mut acc = self.viconst(0);
+            for lane in 0..2u8 {
+                let ea = self.bcx.ins().extractlane(x, lane);
+                let eb = self.bcx.ins().extractlane(y, lane);
+                let c = self.bcx.ins().fcmp(cc, ea, eb);
+                let n = self.bcx.ins().uextend(ctypes::I64, c);
+                acc = self.bcx.ins().insertlane(acc, n, lane);
+            }
+            return (acc, Ty::B);
+        }
         let r = if a.1 == Ty::I && b.1 == Ty::I {
             self.bcx.ins().icmp(int_cc(op), a.0, b.0)
         } else {
@@ -2536,6 +2876,46 @@ impl<'a, 'b> Translator<'a, 'b> {
         };
         let v = self.bcx.ins().uextend(ctypes::I64, r);
         (v, Ty::B)
+    }
+
+    fn select_ir(
+        &mut self,
+        c: (IrValue, Ty),
+        t: (IrValue, Ty),
+        e: (IrValue, Ty),
+    ) -> Result<(IrValue, Ty), String> {
+        // Result type unification mirrors binop rules: F wins, then I.
+        let rty = if t.1 == Ty::F || e.1 == Ty::F {
+            Ty::F
+        } else if t.1 == Ty::I || e.1 == Ty::I {
+            Ty::I
+        } else {
+            Ty::B
+        };
+        let (tv, ev) = if rty == Ty::F {
+            (self.to_f64(t), self.to_f64(e))
+        } else {
+            (t.0, e.0)
+        };
+        if self.vec2 {
+            // Vector select does not lower on x86; scalarize per lane.
+            let mut acc = if rty == Ty::F {
+                let z = self.fconst(0.0);
+                self.splat1(z, Ty::F)
+            } else {
+                self.viconst(0)
+            };
+            for lane in 0..2u8 {
+                let cl = self.bcx.ins().extractlane(c.0, lane);
+                let tl = self.bcx.ins().extractlane(tv, lane);
+                let el = self.bcx.ins().extractlane(ev, lane);
+                let s = self.bcx.ins().select(cl, tl, el);
+                acc = self.bcx.ins().insertlane(acc, s, lane);
+            }
+            return Ok((acc, rty));
+        }
+        let v = self.bcx.ins().select(c.0, tv, ev);
+        Ok((v, rty))
     }
 
     fn sign_ir(&mut self, a: (IrValue, Ty)) -> Result<(IrValue, Ty), String> {
@@ -2612,10 +2992,21 @@ impl<'a, 'b> Translator<'a, 'b> {
             19 => {
                 let t = self.to_f64(args[0]);
                 let dt = self.to_f64(args[1]);
-                let c = self.fconst(1e-3);
+                let c0 = self.fconst(1e-3);
+                let c = self.splat1(c0, Ty::F);
                 let scaled = self.bcx.ins().fmul(c, dt);
                 let num = self.bcx.ins().fadd(t, scaled);
                 let q = self.bcx.ins().fdiv(num, dt);
+                if self.vec2 {
+                    // Vector fcvt_to_sint is unsupported; scalarize.
+                    let mut acc = self.viconst(0);
+                    for lane in 0..2u8 {
+                        let lq = self.bcx.ins().extractlane(q, lane);
+                        let lv = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, lq);
+                        acc = self.bcx.ins().insertlane(acc, lv, lane);
+                    }
+                    return Ok((acc, Ty::I));
+                }
                 let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, q);
                 Ok((v, Ty::I))
             }
@@ -2726,6 +3117,7 @@ fn compile_jit_program(
     temp_types: &[Option<Ty>],
     spec: DomainSpec,
     mat_dtypes: &[Option<DType>],
+    vec2: bool,
 ) -> Result<JitCompiled, String> {
     let entries = simulate(prog, slots, temp_types)?;
     let mut flag_builder = cranelift::settings::builder();
@@ -2839,7 +3231,7 @@ fn compile_jit_program(
         let b = bcx.create_block();
         bcx.append_block_param(b, ctypes::I64);
         for ty in &entries[pc].stack {
-            bcx.append_block_param(b, cty(*ty));
+            bcx.append_block_param(b, cty_mode(*ty, vec2));
         }
         blocks.insert(*pc, b);
     }
@@ -2849,6 +3241,7 @@ fn compile_jit_program(
         bcx,
         slots,
         spec,
+        vec2,
         frefs: &frefs,
         mat_dtypes,
         p_len: params[0],
@@ -2905,7 +3298,7 @@ fn compile_jit_program(
         let mut cur = *pc;
         loop {
             if cur == prog.len() {
-                let one = tr.iconst(1);
+                let one = tr.iconst(if tr.vec2 { 2 } else { 1 });
                 let pos = tr.pos;
                 let np = tr.bcx.ins().iadd(pos, one);
                 tr.bcx.ins().jump(header, &[BlockArg::Value(np)]);
@@ -2947,8 +3340,19 @@ fn compile_jit_program(
                     cur += 1;
                 }
                 Instr::LoadIndex => {
-                    let v = tr.domain_value()?;
-                    tr.stack.push((v, Ty::I));
+                    if tr.vec2 {
+                        // Two consecutive domain indices as I64X2.
+                        let dv = tr.domain_value()?;
+                        let base = tr.bcx.ins().splat(ctypes::I64X2, dv);
+                        let z = tr.viconst(0);
+                        let one = tr.iconst(1);
+                        let off = tr.bcx.ins().insertlane(z, one, 1);
+                        let v = tr.bcx.ins().iadd(base, off);
+                        tr.stack.push((v, Ty::I));
+                    } else {
+                        let v = tr.domain_value()?;
+                        tr.stack.push((v, Ty::I));
+                    }
                     cur += 1;
                 }
                 Instr::Dup => {
@@ -2962,6 +3366,9 @@ fn compile_jit_program(
                 }
                 Instr::Store { slot, cond } => {
                     let v = popv!();
+                    if tr.vec2 && cond.is_some() {
+                        return Err("vec2 conditional store".into());
+                    }
                     match cond {
                         Some(cs) => {
                             let c = tr.load_slot(cs)?;
@@ -2982,6 +3389,9 @@ fn compile_jit_program(
                 }
                 Instr::StoreOp { slot, op, cond } => {
                     let rhs = popv!();
+                    if tr.vec2 && cond.is_some() {
+                        return Err("vec2 conditional store_op".into());
+                    }
                     let cur_v = tr.load_slot(slot)?;
                     let res = tr.binop_ir(op, cur_v, rhs)?;
                     match cond {
@@ -3008,6 +3418,9 @@ fn compile_jit_program(
                     break;
                 }
                 Instr::JumpIfFalse(t) => {
+                    if tr.vec2 {
+                        return Err("vec2 conditional jump".into());
+                    }
                     let v = popv!();
                     let c8 = tr.to_bool_i8(v);
                     let z = tr.iconst8(0);
@@ -3021,6 +3434,9 @@ fn compile_jit_program(
                     cur += 1;
                 }
                 Instr::JumpIfTrue(t) => {
+                    if tr.vec2 {
+                        return Err("vec2 conditional jump".into());
+                    }
                     let v = popv!();
                     let c8 = tr.to_bool_i8(v);
                     let jargs = jump_args!();
@@ -3039,7 +3455,7 @@ fn compile_jit_program(
                             (nv, Ty::F)
                         }
                         _ => {
-                            let z = tr.iconst(0);
+                            let z = tr.zero_i();
                             let nv = tr.bcx.ins().isub(z, v.0);
                             (nv, Ty::I)
                         }
@@ -3049,11 +3465,29 @@ fn compile_jit_program(
                 }
                 Instr::Not => {
                     let v = popv!();
-                    let c8 = tr.to_bool_i8(v);
-                    let z = tr.iconst8(0);
-                    let inv = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
-                    let r = tr.bcx.ins().uextend(ctypes::I64, inv);
-                    tr.stack.push((r, Ty::B));
+                    let r = if tr.vec2 {
+                        match v.1 {
+                            Ty::B => {
+                                let n = tr.bcx.ins().bnot(v.0);
+                                let one = tr.viconst(1);
+                                (tr.bcx.ins().band(n, one), Ty::B)
+                            }
+                            Ty::I => {
+                                let z = tr.viconst(0);
+                                let c = tr.bcx.ins().icmp(IntCC::Equal, v.0, z);
+                                let one = tr.viconst(1);
+                                (tr.bcx.ins().band(c, one), Ty::B)
+                            }
+                            Ty::F => return Err("vec2 not float".into()),
+                        }
+                    } else {
+                        let c8 = tr.to_bool_i8(v);
+                        let z = tr.iconst8(0);
+                        let inv = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
+                        let r = tr.bcx.ins().uextend(ctypes::I64, inv);
+                        (r, Ty::B)
+                    };
+                    tr.stack.push(r);
                     cur += 1;
                 }
                 Instr::BinOp(op) => {
@@ -3071,6 +3505,11 @@ fn compile_jit_program(
                     cur += 1;
                 }
                 Instr::Call { func, argc } => {
+                    if tr.vec2 && !matches!(func, 3 | 13 | 19) {
+                        // Only sqrt (3), fabs (13) and timestep (19)
+                        // have vector forms; other libcalls are scalar.
+                        return Err("vec2 call".into());
+                    }
                     let n = argc as usize;
                     if tr.stack.len() < n {
                         return Err("stack underflow".into());
@@ -3081,12 +3520,37 @@ fn compile_jit_program(
                     cur += 1;
                 }
                 Instr::CallTa { slot, argc } => {
+                    if tr.vec2 {
+                        return Err("vec2 timedarray call".into());
+                    }
                     let n = argc as usize;
                     if tr.stack.len() < n {
                         return Err("stack underflow".into());
                     }
                     let args: Vec<(IrValue, Ty)> = tr.stack.split_off(tr.stack.len() - n);
                     let r = tr.call_ta_ir(slot, args)?;
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                Instr::Band => {
+                    let b = popv!();
+                    let a = popv!();
+                    let v = tr.bcx.ins().band(a.0, b.0);
+                    tr.stack.push((v, Ty::B));
+                    cur += 1;
+                }
+                Instr::Bor => {
+                    let b = popv!();
+                    let a = popv!();
+                    let v = tr.bcx.ins().bor(a.0, b.0);
+                    tr.stack.push((v, Ty::B));
+                    cur += 1;
+                }
+                Instr::Select => {
+                    let e = popv!();
+                    let t = popv!();
+                    let c = popv!();
+                    let r = tr.select_ir(c, t, e)?;
                     tr.stack.push(r);
                     cur += 1;
                 }
@@ -3124,6 +3588,10 @@ fn parallel_enabled() -> bool {
     // Read per call (cheap relative to an execute) so tests and users
     // can toggle it without restarting the process.
     std::env::var_os("BRIAN_RUST_PARALLEL").is_some()
+}
+
+fn vec2_enabled() -> bool {
+    std::env::var_os("BRIAN_RUST_NO_VEC2").is_none()
 }
 
 fn cached_parallelism() -> usize {
@@ -3371,6 +3839,35 @@ impl Program {
             ));
         }
         Ok(())
+    }
+
+    // Sync VM temp values into the vec2 (16-byte stride) buffers,
+    // broadcasting scalar-phase temps into both lanes.
+    fn sync_state_to_buffers_vec2(
+        &self,
+        state: &ExecState,
+        ftemps: &mut [f64],
+        itemps: &mut [i64],
+    ) {
+        for slot in 0..self.slots.len() {
+            if state.cur_kind[slot] == 3 {
+                match state.temps[slot] {
+                    Value::F(x) => {
+                        ftemps[2 * slot] = x;
+                        ftemps[2 * slot + 1] = x;
+                    }
+                    Value::I(x) => {
+                        itemps[2 * slot] = x;
+                        itemps[2 * slot + 1] = x;
+                    }
+                    Value::B(b) => {
+                        let v = if b { 1 } else { 0 };
+                        itemps[2 * slot] = v;
+                        itemps[2 * slot + 1] = v;
+                    }
+                }
+            }
+        }
     }
 
     fn sync_state_to_buffers(&self, state: &ExecState, ftemps: &mut [f64], itemps: &mut [i64]) {

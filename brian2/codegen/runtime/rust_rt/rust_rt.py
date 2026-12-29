@@ -220,6 +220,21 @@ def _const_tagged(value):
     raise _Unsupported(f"unsupported constant {value!r}")
 
 
+def _contains_rand_call(node):
+    """True if the expression subtree draws from rand()/randn().
+
+    Branchless lowering (band/bor/select) evaluates every operand;
+    where short-circuit jumps would skip a rand() draw, the builder
+    keeps jump lowering so draw order stays identical to Cython.
+    """
+    return any(
+        isinstance(sub, ast.Call)
+        and isinstance(sub.func, ast.Name)
+        and sub.func.id in ("rand", "randn")
+        for sub in ast.walk(node)
+    )
+
+
 class _BuiltProgram:
     def __init__(self, scalar_prog, vector_prog, slots, slot_by_name,
                  columnar_prog=None, temp_types=None):
@@ -479,7 +494,10 @@ class _Builder:
                 elif not isinstance(node.op, ast.UAdd):
                     raise _Unsupported(f"unsupported unary op {type(node.op)}")
         elif isinstance(node, ast.BoolOp):
-            if columnar:
+            if columnar or (
+                not scalar_mode
+                and not any(_contains_rand_call(v) for v in node.values[1:])
+            ):
                 # Columnar mode evaluates all operands (no short-circuit);
                 # operands after the first are conditional contexts, where
                 # rand()/randn() would draw in a different order.
@@ -533,9 +551,21 @@ class _Builder:
                 )
             except Exception:
                 self._temp_types_ok = False
+            if not scalar_mode and not columnar and len(node.ops) == 1:
+                # Direct single comparison (branchless; both operands
+                # are always evaluated, as with jump lowering).
+                self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
+                self.compile_expr(
+                    node.comparators[0], out, scalar_mode, columnar, conditional
+                )
+                out.append(["cmp", _CMPOPS[type(node.ops[0])]])
+                return
             self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
             out.append(["store", t_prev, None])
-            if columnar:
+            if columnar or (
+                not scalar_mode
+                and not any(_contains_rand_call(c) for c in node.comparators[1:])
+            ):
                 for idx, (op, comparator) in enumerate(
                     zip(node.ops, node.comparators)
                 ):
@@ -574,7 +604,11 @@ class _Builder:
                 out.append(["const", "b", False])
                 done[1] = len(out)
         elif isinstance(node, ast.IfExp):
-            if columnar:
+            if columnar or (
+                not scalar_mode
+                and not _contains_rand_call(node.body)
+                and not _contains_rand_call(node.orelse)
+            ):
                 self.compile_expr(node.test, out, scalar_mode, columnar, conditional)
                 self.compile_expr(node.body, out, scalar_mode, columnar, True)
                 self.compile_expr(node.orelse, out, scalar_mode, columnar, True)
@@ -891,6 +925,9 @@ class RustCodeObject(CodeObject):
             device.rand_buffer_index,
             device.randn_buffer,
             device.randn_buffer_index,
+            # Vec2 currently pays off for stateupdate loops; the
+            # threshold template's scalarized compares do not.
+            self.template_name == "stateupdate",
         )
         # For the synapses template the spike queue object is stored
         # directly in the variables dict (Variables.add_object).
