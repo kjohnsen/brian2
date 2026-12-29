@@ -11,6 +11,15 @@
 //! so seeded runs reproduce the Cython target's random stream exactly as
 //! long as draw order matches.
 
+use cranelift::ir::InstBuilder as _;
+use cranelift::settings::Configurable as _;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift::ir::condcodes::{FloatCC, IntCC};
+use cranelift::ir::types as ctypes;
+use cranelift::ir::{AbiParam, Block, BlockArg, FuncRef, MemFlags, Signature, Type, UserFuncName};
+use cranelift::ir::Value as IrValue;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module as _, default_libcall_names};
 use numpy::{PyArray, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -270,6 +279,12 @@ struct RandState {
     size: usize,
 }
 
+#[allow(dead_code)] // `module` is kept alive so the code stays mapped
+struct JitCompiled {
+    module: JITModule,
+    func_addr: usize,
+}
+
 #[pyclass(unsendable)]
 struct Program {
     scalar_prog: Vec<Instr>,
@@ -279,6 +294,13 @@ struct Program {
     columnar_prog: Option<Vec<Instr>>,
     slots: Vec<Slot>,
     rand: RandState,
+    // Static temp-slot types and domain kind from Python, plus the
+    // materialized-temp dtypes, used by the Cranelift JIT translator.
+    temp_types: Vec<Option<Ty>>,
+    domain_spec: DomainSpec,
+    mat_dtypes: Vec<Option<DType>>,
+    jit_scalar: Option<JitCompiled>,
+    jit_vector: Option<JitCompiled>,
 }
 
 fn decode_instrs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Instr>> {
@@ -488,6 +510,9 @@ fn compile_program(
     vector_prog: &Bound<'_, PyAny>,
     columnar_prog: Option<&Bound<'_, PyAny>>,
     slots: &Bound<'_, PyAny>,
+    temp_types: Option<&Bound<'_, PyAny>>,
+    domain_spec: Option<String>,
+    materialize_spec: Option<&Bound<'_, PyAny>>,
     rand_buffer: &Bound<'_, PyAny>,
     rand_buffer_index: &Bound<'_, PyAny>,
     randn_buffer: &Bound<'_, PyAny>,
@@ -502,14 +527,98 @@ fn compile_program(
             "RNG buffers must be float64 data with int32 indices",
         ));
     }
+    let scalar_prog_v = decode_instrs(scalar_prog)?;
+    let vector_prog_v = decode_instrs(vector_prog)?;
+    let columnar_prog_v = match columnar_prog {
+        Some(p) => Some(decode_instrs(p)?),
+        None => None,
+    };
+    let slots_v = decode_slots(slots)?;
+    let nslots = slots_v.len();
+    // Static temp types and domain spec for the JIT; any inconsistency
+    // disables JIT while the VM paths remain unaffected.
+    let mut jit_ok = true;
+    let temp_types_v: Vec<Option<Ty>> = match temp_types {
+        Some(tt) => {
+            let list: Vec<Option<String>> = tt.extract()?;
+            if list.len() != nslots {
+                jit_ok = false;
+                vec![None; nslots]
+            } else {
+                list.iter()
+                    .map(|o| {
+                        o.as_deref().map(|s| match s {
+                            "F" => Ty::F,
+                            "I" => Ty::I,
+                            _ => Ty::B,
+                        })
+                    })
+                    .collect()
+            }
+        }
+        None => {
+            jit_ok = false;
+            vec![None; nslots]
+        }
+    };
+    let spec_v = match domain_spec.as_deref() {
+        Some("range") => DomainSpec::Range,
+        Some("i32") => DomainSpec::I32,
+        Some("i64") => DomainSpec::I64,
+        _ => {
+            jit_ok = false;
+            DomainSpec::Range
+        }
+    };
+    let mut mat_dtypes_v: Vec<Option<DType>> = vec![None; nslots];
+    if let Some(spec_obj) = materialize_spec {
+        let items: Vec<Bound<'_, PyAny>> = spec_obj.extract()?;
+        for item in &items {
+            let t = item.cast::<PyTuple>()?;
+            let slot_id: usize = t.get_item(0)?.extract()?;
+            let tag: String = t.get_item(1)?.extract()?;
+            if slot_id >= nslots || !matches!(slots_v[slot_id], Slot::Temp) {
+                jit_ok = false;
+                break;
+            }
+            mat_dtypes_v[slot_id] = Some(DType::from_tag(&tag)?);
+        }
+    }
+    let jit_debug = std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some();
+    let jit_scalar = if jit_ok {
+        match compile_jit_program(&scalar_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                if jit_debug {
+                    eprintln!("brian2-rustrt: scalar JIT bailed: {e}");
+                }
+                None
+            }
+        }
+    } else {
+        if jit_debug {
+            eprintln!("brian2-rustrt: JIT disabled (temp types/domain spec)");
+        }
+        None
+    };
+    let jit_vector = if jit_ok {
+        match compile_jit_program(&vector_prog_v, &slots_v, &temp_types_v, spec_v, &mat_dtypes_v) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                if jit_debug {
+                    eprintln!("brian2-rustrt: vector JIT bailed: {e}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     Ok(Program {
-        scalar_prog: decode_instrs(scalar_prog)?,
-        vector_prog: decode_instrs(vector_prog)?,
-        columnar_prog: match columnar_prog {
-            Some(p) => Some(decode_instrs(p)?),
-            None => None,
-        },
-        slots: decode_slots(slots)?,
+        scalar_prog: scalar_prog_v,
+        vector_prog: vector_prog_v,
+        columnar_prog: columnar_prog_v,
+        slots: slots_v,
         rand: RandState {
             rand_ptr: rand_ptr as *mut f64,
             rand_idx: rand_idx as *mut i32,
@@ -517,6 +626,11 @@ fn compile_program(
             randn_idx: randn_idx as *mut i32,
             size,
         },
+        temp_types: temp_types_v,
+        domain_spec: spec_v,
+        mat_dtypes: mat_dtypes_v,
+        jit_scalar,
+        jit_vector,
     })
 }
 
@@ -652,6 +766,71 @@ fn ta_lookup(ptr: *const f64, rows: usize, cols: usize, epsilon: f64, k: f64, t:
     }
 }
 
+fn refill_buf(py: Python<'_>, ptr: *mut f64, size: usize, rand: bool) -> PyResult<()> {
+    let np = py.import("numpy")?;
+    let random = np.getattr("random")?;
+    let arr = random.call_method1(if rand { "rand" } else { "randn" }, (size,))?;
+    let (src, dtype, len) = array_ptr(&arr)?;
+    if dtype != DType::F64 || len != size {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "numpy random refill has unexpected shape/dtype",
+        ));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src as *const f64, ptr, size);
+    }
+    Ok(())
+}
+
+fn draw_from(py: Python<'_>, rand_state: &RandState, rand: bool) -> PyResult<f64> {
+    let (ptr, idx_ptr) = if rand {
+        (rand_state.rand_ptr, rand_state.rand_idx)
+    } else {
+        (rand_state.randn_ptr, rand_state.randn_idx)
+    };
+    unsafe {
+        let mut idx = *idx_ptr as usize;
+        if idx == 0 {
+            refill_buf(py, ptr, rand_state.size, rand)?;
+        }
+        let val = *ptr.add(idx);
+        idx += 1;
+        if idx == rand_state.size {
+            idx = 0;
+        }
+        *idx_ptr = idx as i32;
+        Ok(val)
+    }
+}
+
+/// Draw helper called from JIT-compiled code for `rand()`/`randn()` calls.
+/// `state` points at the owning `Program`'s `RandState`; the GIL is held by
+/// the `execute` call that invoked the JIT code, so `Python::attach` on the
+/// same thread is a no-op acquisition.
+#[no_mangle]
+pub extern "C" fn brian_rand_draw(state: *mut RandState, rand: i64) -> f64 {
+    let st = unsafe { &*state };
+    let (ptr, idx_ptr) = if rand != 0 {
+        (st.rand_ptr, st.rand_idx)
+    } else {
+        (st.randn_ptr, st.randn_idx)
+    };
+    unsafe {
+        let mut idx = *idx_ptr as usize;
+        if idx != 0 {
+            // Fast path: buffer hit needs no Python API at all.
+            let val = *ptr.add(idx);
+            idx += 1;
+            if idx == st.size {
+                idx = 0;
+            }
+            *idx_ptr = idx as i32;
+            return val;
+        }
+    }
+    Python::attach(|py| draw_from(py, st, rand != 0).unwrap_or(0.0))
+}
+
 impl Program {
     fn eff_index(&self, slot_id: usize, state: &ExecState) -> usize {
         self.eff_at(slot_id, state, state.pos)
@@ -734,40 +913,11 @@ impl Program {
         } else {
             (self.rand.randn_ptr, self.rand.size)
         };
-        let np = py.import("numpy")?;
-        let random = np.getattr("random")?;
-        let arr = random.call_method1(if rand { "rand" } else { "randn" }, (size,))?;
-        let (src, dtype, len) = array_ptr(&arr)?;
-        if dtype != DType::F64 || len != size {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "numpy random refill has unexpected shape/dtype",
-            ));
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(src as *const f64, ptr, size);
-        }
-        Ok(())
+        refill_buf(py, ptr, size, rand)
     }
 
     fn draw(&self, py: Python<'_>, rand: bool) -> PyResult<f64> {
-        let (ptr, idx_ptr) = if rand {
-            (self.rand.rand_ptr, self.rand.rand_idx)
-        } else {
-            (self.rand.randn_ptr, self.rand.randn_idx)
-        };
-        unsafe {
-            let mut idx = *idx_ptr as usize;
-            if idx == 0 {
-                self.refill(py, rand)?;
-            }
-            let val = *ptr.add(idx);
-            idx += 1;
-            if idx == self.rand.size {
-                idx = 0;
-            }
-            *idx_ptr = idx as i32;
-            Ok(val)
-        }
+        draw_from(py, &self.rand, rand)
     }
 
     fn call_func(
@@ -2188,8 +2338,8 @@ impl Program {
                     cur_index.push(-1);
                     const_vals.push(Value::F(0.0));
                 }
-                Slot::TimedArray { .. } => {
-                    cur_ptrs.push(std::ptr::null_mut());
+                Slot::TimedArray { ptr, .. } => {
+                    cur_ptrs.push(*ptr as *mut u8);
                     cur_kind.push(4);
                     cur_dtype.push(DType::F64);
                     cur_index.push(-1);
@@ -2218,7 +2368,44 @@ impl Program {
             const_vals,
             materialize: mats,
         };
-        self.run_prog(&self.scalar_prog, &mut state, py, true)?;
+        // JIT dispatch: compiled programs run natively; anything the
+        // translator rejected (or a materialize slot it does not know)
+        // falls back to the VM/columnar paths below.
+        let nslots = self.slots.len();
+        let mut ftemps = vec![0.0f64; nslots];
+        let mut itemps = vec![0i64; nslots];
+        let mut mat_ptrs = vec![0i64; nslots];
+        for (mslot, mptr, _) in &state.materialize {
+            mat_ptrs[*mslot] = *mptr as i64;
+        }
+        let mat_ok = state
+            .materialize
+            .iter()
+            .all(|(s, _, _)| self.mat_dtypes.get(*s).copied().flatten().is_some());
+        let scalar_jit = if mat_ok { self.jit_scalar.as_ref() } else { None };
+        let vector_jit = if mat_ok { self.jit_vector.as_ref() } else { None };
+        let slot_ptrs: Vec<i64> = state.cur_ptrs.iter().map(|p| *p as i64).collect();
+        let domain_ptr: i64 = match &state.domain {
+            Domain::Range(_) => 0,
+            Domain::I32(p, _) => *p as i64,
+            Domain::I64(p, _) => *p as i64,
+        };
+        if let Some(jit) = scalar_jit {
+            self.call_jit(jit, 1, &slot_ptrs, &mut ftemps, &mut itemps, domain_ptr, &mat_ptrs);
+        } else {
+            self.run_prog(&self.scalar_prog, &mut state, py, true)?;
+        }
+        if let Some(jit) = vector_jit {
+            if scalar_jit.is_none() {
+                self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
+            }
+            let n = state.domain.len() as i64;
+            self.call_jit(jit, n, &slot_ptrs, &mut ftemps, &mut itemps, domain_ptr, &mat_ptrs);
+            return Ok(());
+        }
+        if scalar_jit.is_some() {
+            self.sync_buffers_to_state(&ftemps, &itemps, &mut state);
+        }
         if let Some(columnar_prog) = &self.columnar_prog {
             // Seed columnar temps from the scalar program's results (e.g.
             // loop-invariant scalar temps such as ``_lio_*``).
@@ -2247,6 +2434,1266 @@ impl Program {
             }
         }
         Ok(())
+    }
+}
+
+// ---------- Cranelift JIT translator ----------
+//
+// Translates the scalar/vector bytecode programs into a single native
+// per-element loop function:
+//
+//   fn(len, slot_ptrs, ftemps, itemps, domain_ptr, rand_state, mat_ptrs)
+//
+// all parameters i64 (pointers passed as integers). Temp slots live in
+// per-execute f64/i64 buffer arrays indexed by slot; materialized temps
+// additionally write cast values to their scratch arrays at the current
+// position. Any unsupported construct bails out to the VM/columnar paths.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ty {
+    F,
+    I,
+    B,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DomainSpec {
+    Range,
+    I32,
+    I64,
+}
+
+fn ty_of_value(v: Value) -> Ty {
+    match v {
+        Value::F(_) => Ty::F,
+        Value::I(_) => Ty::I,
+        Value::B(_) => Ty::B,
+    }
+}
+
+fn dtype_ty(dt: DType) -> Ty {
+    match dt {
+        DType::F64 | DType::F32 => Ty::F,
+        DType::Bool => Ty::B,
+        _ => Ty::I,
+    }
+}
+
+fn cty(ty: Ty) -> Type {
+    match ty {
+        Ty::F => ctypes::F64,
+        _ => ctypes::I64,
+    }
+}
+
+fn binop_result_ty(op: Arith, a: Ty, b: Ty) -> Ty {
+    if op == Arith::Div {
+        Ty::F
+    } else if a == Ty::I && b == Ty::I {
+        Ty::I
+    } else {
+        Ty::F
+    }
+}
+
+fn call_result_ty(func: u8) -> Result<Ty, String> {
+    Ok(match func {
+        0..=15 => Ty::F,
+        16..=19 => Ty::I,
+        20 | 21 => Ty::F,
+        _ => return Err(format!("unknown func {func}")),
+    })
+}
+
+fn slot_static_ty(slots: &[Slot], temp_tys: &[Option<Ty>], slot: usize) -> Option<Ty> {
+    match &slots[slot] {
+        Slot::Const(v) => Some(ty_of_value(*v)),
+        Slot::ScalarArray { dtype, .. } | Slot::Array { dtype, .. } => Some(dtype_ty(*dtype)),
+        Slot::Temp => temp_tys.get(slot).copied().flatten(),
+        Slot::TimedArray { .. } => Some(Ty::F),
+    }
+}
+
+struct SimEntry {
+    stack: Vec<Ty>,
+    temps: Vec<Option<Ty>>,
+}
+
+fn sim_enqueue(
+    entries: &std::collections::HashMap<usize, SimEntry>,
+    queue: &mut std::collections::VecDeque<(usize, Vec<Ty>, Vec<Option<Ty>>)>,
+    pc: usize,
+    stack: Vec<Ty>,
+    temps: Vec<Option<Ty>>,
+) -> Result<(), String> {
+    if let Some(e) = entries.get(&pc) {
+        if e.stack == stack && e.temps == temps {
+            Ok(())
+        } else {
+            Err(format!("merge mismatch at {pc}"))
+        }
+    } else {
+        queue.push_back((pc, stack, temps));
+        Ok(())
+    }
+}
+
+/// Abstract-interpret the program computing, for every block start (entry
+/// and jump targets), the stack types and temp-slot types at block entry.
+/// Temp types come from Python's static tracking or from stores seen
+/// earlier in the same block. Fails (JIT disabled) on any inconsistency
+/// or unsupported instruction.
+fn simulate(
+    prog: &[Instr],
+    slots: &[Slot],
+    temp_types0: &[Option<Ty>],
+) -> Result<std::collections::HashMap<usize, SimEntry>, String> {
+    use std::collections::{HashMap, VecDeque};
+    let mut entries: HashMap<usize, SimEntry> = HashMap::new();
+    let mut queue: VecDeque<(usize, Vec<Ty>, Vec<Option<Ty>>)> = VecDeque::new();
+    queue.push_back((0, Vec::new(), temp_types0.to_vec()));
+    let mut steps = 0usize;
+    while let Some((pc0, stack0, temps0)) = queue.pop_front() {
+        if let Some(e) = entries.get(&pc0) {
+            if e.stack != stack0 || e.temps != temps0 {
+                return Err(format!("merge mismatch at {pc0}"));
+            }
+            continue;
+        }
+        entries.insert(
+            pc0,
+            SimEntry {
+                stack: stack0.clone(),
+                temps: temps0.clone(),
+            },
+        );
+        let mut stack = stack0;
+        let mut temps = temps0;
+        let mut cur = pc0;
+        loop {
+            steps += 1;
+            if steps > 2_000_000 {
+                return Err("simulation step limit".into());
+            }
+            if cur == prog.len() {
+                if !stack.is_empty() {
+                    return Err("stack not empty at end".into());
+                }
+                break;
+            }
+            if cur != pc0 && entries.contains_key(&cur) {
+                sim_enqueue(&entries, &mut queue, cur, stack.clone(), temps.clone())?;
+                break;
+            }
+            macro_rules! pop_ty {
+                () => {
+                    stack.pop().ok_or_else(|| "stack underflow".to_string())?
+                };
+            }
+            match prog[cur] {
+                Instr::Const(v) => {
+                    stack.push(ty_of_value(v));
+                    cur += 1;
+                }
+                Instr::Load(slot) => {
+                    let t = slot_static_ty(slots, &temps, slot).ok_or("load type unknown")?;
+                    stack.push(t);
+                    cur += 1;
+                }
+                Instr::LoadIndex => {
+                    stack.push(Ty::I);
+                    cur += 1;
+                }
+                Instr::Dup => {
+                    let t = *stack.last().ok_or("stack underflow")?;
+                    stack.push(t);
+                    cur += 1;
+                }
+                Instr::Pop => {
+                    pop_ty!();
+                    cur += 1;
+                }
+                Instr::Store { slot, .. } => {
+                    let ty = pop_ty!();
+                    match &slots[slot] {
+                        Slot::Temp => {
+                            if let Some(old) = temps[slot] {
+                                if old != ty {
+                                    return Err("temp type conflict".into());
+                                }
+                            }
+                            temps[slot] = Some(ty);
+                        }
+                        Slot::Const(_) | Slot::TimedArray { .. } => {
+                            return Err("bad store target".into())
+                        }
+                        _ => {}
+                    }
+                    cur += 1;
+                }
+                Instr::StoreOp { slot, op, .. } => {
+                    let rhs = pop_ty!();
+                    let cur_ty = slot_static_ty(slots, &temps, slot).ok_or("storeop type")?;
+                    let res = binop_result_ty(op, cur_ty, rhs);
+                    match &slots[slot] {
+                        Slot::Temp => {
+                            if let Some(old) = temps[slot] {
+                                if old != res {
+                                    return Err("temp type conflict".into());
+                                }
+                            }
+                            temps[slot] = Some(res);
+                        }
+                        Slot::Const(_) | Slot::TimedArray { .. } => {
+                            return Err("bad storeop target".into())
+                        }
+                        _ => {}
+                    }
+                    cur += 1;
+                }
+                Instr::Jump(t) => {
+                    sim_enqueue(&entries, &mut queue, t, stack.clone(), temps.clone())?;
+                    break;
+                }
+                Instr::JumpIfFalse(t) | Instr::JumpIfTrue(t) => {
+                    pop_ty!();
+                    sim_enqueue(&entries, &mut queue, t, stack.clone(), temps.clone())?;
+                    cur += 1;
+                }
+                Instr::Neg => {
+                    let t = pop_ty!();
+                    stack.push(if t == Ty::B { Ty::I } else { t });
+                    cur += 1;
+                }
+                Instr::Not => {
+                    pop_ty!();
+                    stack.push(Ty::B);
+                    cur += 1;
+                }
+                Instr::BinOp(op) => {
+                    let b = pop_ty!();
+                    let a = pop_ty!();
+                    if op == Arith::Pow && a == Ty::I && b == Ty::I {
+                        return Err("int pow".into());
+                    }
+                    stack.push(binop_result_ty(op, a, b));
+                    cur += 1;
+                }
+                Instr::Cmp(_) => {
+                    pop_ty!();
+                    pop_ty!();
+                    stack.push(Ty::B);
+                    cur += 1;
+                }
+                Instr::Call { func, argc } => {
+                    for _ in 0..argc {
+                        pop_ty!();
+                    }
+                    stack.push(call_result_ty(func)?);
+                    cur += 1;
+                }
+                Instr::CallTa { slot, argc } => {
+                    for _ in 0..argc {
+                        pop_ty!();
+                    }
+                    if !matches!(slots[slot], Slot::TimedArray { .. }) {
+                        return Err("call_ta bad slot".into());
+                    }
+                    stack.push(Ty::F);
+                    cur += 1;
+                }
+                _ => return Err("unsupported instruction for JIT".into()),
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn dtype_elem_size(dt: DType) -> i64 {
+    match dt {
+        DType::F64 | DType::I64 | DType::U64 => 8,
+        DType::F32 | DType::I32 | DType::U32 => 4,
+        DType::I16 | DType::U16 => 2,
+        _ => 1,
+    }
+}
+
+fn dtype_load_ty(dt: DType) -> Type {
+    match dt {
+        DType::F64 => ctypes::F64,
+        DType::F32 => ctypes::F32,
+        DType::I64 | DType::U64 => ctypes::I64,
+        DType::I32 | DType::U32 => ctypes::I32,
+        DType::I16 | DType::U16 => ctypes::I16,
+        _ => ctypes::I8,
+    }
+}
+
+fn int_cc(op: Cmp) -> IntCC {
+    match op {
+        Cmp::Lt => IntCC::SignedLessThan,
+        Cmp::Le => IntCC::SignedLessThanOrEqual,
+        Cmp::Gt => IntCC::SignedGreaterThan,
+        Cmp::Ge => IntCC::SignedGreaterThanOrEqual,
+        Cmp::Eq => IntCC::Equal,
+        Cmp::Ne => IntCC::NotEqual,
+    }
+}
+
+fn float_cc(op: Cmp) -> FloatCC {
+    match op {
+        Cmp::Lt => FloatCC::LessThan,
+        Cmp::Le => FloatCC::LessThanOrEqual,
+        Cmp::Gt => FloatCC::GreaterThan,
+        Cmp::Ge => FloatCC::GreaterThanOrEqual,
+        Cmp::Eq => FloatCC::Equal,
+        Cmp::Ne => FloatCC::NotEqual,
+    }
+}
+
+const MATH1_NAMES: [&str; 13] = [
+    "exp", "log", "log10", "sqrt", "sin", "cos", "tan", "sinh", "cosh", "tanh", "asin", "acos",
+    "atan",
+];
+
+struct Translator<'a, 'b> {
+    bcx: FunctionBuilder<'b>,
+    slots: &'a [Slot],
+    spec: DomainSpec,
+    frefs: &'a std::collections::HashMap<String, FuncRef>,
+    mat_dtypes: &'a [Option<DType>],
+    p_len: IrValue,
+    p_slot_ptrs: IrValue,
+    p_ftemps: IrValue,
+    p_itemps: IrValue,
+    p_domain: IrValue,
+    p_rand: IrValue,
+    p_mat_ptrs: IrValue,
+    pos: IrValue,
+    stack: Vec<(IrValue, Ty)>,
+    temp_tys: Vec<Option<Ty>>,
+}
+
+impl<'a, 'b> Translator<'a, 'b> {
+    fn iconst(&mut self, v: i64) -> IrValue {
+        self.bcx.ins().iconst(ctypes::I64, v)
+    }
+    fn iconst8(&mut self, v: i64) -> IrValue {
+        self.bcx.ins().iconst(ctypes::I8, v)
+    }
+    fn fconst(&mut self, x: f64) -> IrValue {
+        self.bcx.ins().f64const(x)
+    }
+    fn slot_ptr(&mut self, slot: usize) -> IrValue {
+        let base = self.p_slot_ptrs;
+        self.bcx
+            .ins()
+            .load(ctypes::I64, MemFlags::new(), base, (slot * 8) as i32)
+    }
+
+    fn domain_value(&mut self) -> Result<IrValue, String> {
+        Ok(match self.spec {
+            DomainSpec::Range => self.pos,
+            DomainSpec::I32 => {
+                let base = self.p_domain;
+                let pos = self.pos;
+                let four = self.iconst(4);
+                let off = self.bcx.ins().imul(pos, four);
+                let addr = self.bcx.ins().iadd(base, off);
+                let v = self.bcx.ins().load(ctypes::I32, MemFlags::new(), addr, 0);
+                self.bcx.ins().sextend(ctypes::I64, v)
+            }
+            DomainSpec::I64 => {
+                let base = self.p_domain;
+                let pos = self.pos;
+                let eight = self.iconst(8);
+                let off = self.bcx.ins().imul(pos, eight);
+                let addr = self.bcx.ins().iadd(base, off);
+                self.bcx.ins().load(ctypes::I64, MemFlags::new(), addr, 0)
+            }
+        })
+    }
+
+    fn eff_index(&mut self, slot: usize) -> Result<IrValue, String> {
+        let index_slot = match &self.slots[slot] {
+            Slot::Array { index_slot, .. } => *index_slot,
+            _ => -1,
+        };
+        if index_slot >= 0 {
+            let islot = index_slot as usize;
+            let idtype = match &self.slots[islot] {
+                Slot::ScalarArray { dtype, .. } | Slot::Array { dtype, .. } => *dtype,
+                _ => return Err("bad index slot".into()),
+            };
+            if dtype_ty(idtype) == Ty::F {
+                return Err("float index array".into());
+            }
+            let dom = self.domain_value()?;
+            let base = self.slot_ptr(islot);
+            let sz = self.iconst(dtype_elem_size(idtype));
+            let off = self.bcx.ins().imul(dom, sz);
+            let addr = self.bcx.ins().iadd(base, off);
+            let (v, _) = self.load_typed(addr, idtype)?;
+            Ok(v)
+        } else {
+            self.domain_value()
+        }
+    }
+
+    fn to_f64(&mut self, v: (IrValue, Ty)) -> IrValue {
+        match v.1 {
+            Ty::F => v.0,
+            _ => self.bcx.ins().fcvt_from_sint(ctypes::F64, v.0),
+        }
+    }
+    fn to_i64(&mut self, v: (IrValue, Ty)) -> IrValue {
+        match v.1 {
+            Ty::F => self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, v.0),
+            _ => v.0,
+        }
+    }
+    fn to_bool_i8(&mut self, v: (IrValue, Ty)) -> IrValue {
+        match v.1 {
+            Ty::F => {
+                let z = self.fconst(0.0);
+                self.bcx.ins().fcmp(FloatCC::NotEqual, v.0, z)
+            }
+            _ => {
+                let z = self.iconst(0);
+                self.bcx.ins().icmp(IntCC::NotEqual, v.0, z)
+            }
+        }
+    }
+
+    fn load_typed(&mut self, addr: IrValue, dtype: DType) -> Result<(IrValue, Ty), String> {
+        let raw = self
+            .bcx
+            .ins()
+            .load(dtype_load_ty(dtype), MemFlags::new(), addr, 0);
+        Ok(match dtype {
+            DType::F64 => (raw, Ty::F),
+            DType::F32 => {
+                let v = self.bcx.ins().fpromote(ctypes::F64, raw);
+                (v, Ty::F)
+            }
+            DType::I8 | DType::I16 | DType::I32 => {
+                let v = self.bcx.ins().sextend(ctypes::I64, raw);
+                (v, Ty::I)
+            }
+            DType::U8 | DType::U16 | DType::U32 => {
+                let v = self.bcx.ins().uextend(ctypes::I64, raw);
+                (v, Ty::I)
+            }
+            DType::I64 | DType::U64 => (raw, Ty::I),
+            DType::Bool => {
+                let v = self.bcx.ins().uextend(ctypes::I64, raw);
+                (v, Ty::B)
+            }
+        })
+    }
+
+    fn cast_store(&mut self, addr: IrValue, dtype: DType, val: (IrValue, Ty)) -> Result<(), String> {
+        match dtype {
+            DType::F64 => {
+                let x = self.to_f64(val);
+                self.bcx.ins().store(MemFlags::new(), x, addr, 0);
+            }
+            DType::F32 => {
+                let x = self.to_f64(val);
+                let y = self.bcx.ins().fdemote(ctypes::F32, x);
+                self.bcx.ins().store(MemFlags::new(), y, addr, 0);
+            }
+            DType::I64 | DType::U64 => {
+                let x = self.to_i64(val);
+                self.bcx.ins().store(MemFlags::new(), x, addr, 0);
+            }
+            DType::I32 | DType::U32 => {
+                let x = self.to_i64(val);
+                let y = self.bcx.ins().ireduce(ctypes::I32, x);
+                self.bcx.ins().store(MemFlags::new(), y, addr, 0);
+            }
+            DType::I16 | DType::U16 => {
+                let x = self.to_i64(val);
+                let y = self.bcx.ins().ireduce(ctypes::I16, x);
+                self.bcx.ins().store(MemFlags::new(), y, addr, 0);
+            }
+            DType::I8 | DType::U8 => {
+                let x = self.to_i64(val);
+                let y = self.bcx.ins().ireduce(ctypes::I8, x);
+                self.bcx.ins().store(MemFlags::new(), y, addr, 0);
+            }
+            DType::Bool => {
+                let b = self.to_bool_i8(val);
+                self.bcx.ins().store(MemFlags::new(), b, addr, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn const_ir(&mut self, v: Value) -> (IrValue, Ty) {
+        match v {
+            Value::F(x) => (self.bcx.ins().f64const(x), Ty::F),
+            Value::I(x) => (self.bcx.ins().iconst(ctypes::I64, x), Ty::I),
+            Value::B(b) => (
+                self.bcx.ins().iconst(ctypes::I64, if b { 1 } else { 0 }),
+                Ty::B,
+            ),
+        }
+    }
+
+    fn load_slot(&mut self, slot: usize) -> Result<(IrValue, Ty), String> {
+        enum Info {
+            Const(Value),
+            Scalar(DType),
+            Arr(DType),
+            Temp,
+            Ta,
+        }
+        let info = match &self.slots[slot] {
+            Slot::Const(v) => Info::Const(*v),
+            Slot::ScalarArray { dtype, .. } => Info::Scalar(*dtype),
+            Slot::Array { dtype, .. } => Info::Arr(*dtype),
+            Slot::Temp => Info::Temp,
+            Slot::TimedArray { .. } => Info::Ta,
+        };
+        match info {
+            Info::Const(v) => Ok(self.const_ir(v)),
+            Info::Scalar(dt) => {
+                let base = self.slot_ptr(slot);
+                self.load_typed(base, dt)
+            }
+            Info::Arr(dt) => {
+                let eff = self.eff_index(slot)?;
+                let base = self.slot_ptr(slot);
+                let sz = self.iconst(dtype_elem_size(dt));
+                let off = self.bcx.ins().imul(eff, sz);
+                let addr = self.bcx.ins().iadd(base, off);
+                self.load_typed(addr, dt)
+            }
+            Info::Temp => {
+                let ty = self.temp_tys[slot].ok_or("temp load without type")?;
+                let base = if ty == Ty::F { self.p_ftemps } else { self.p_itemps };
+                let v = self
+                    .bcx
+                    .ins()
+                    .load(cty(ty), MemFlags::new(), base, (slot * 8) as i32);
+                Ok((v, ty))
+            }
+            Info::Ta => Err("TimedArray loaded as value".into()),
+        }
+    }
+
+    fn store_slot(&mut self, slot: usize, val: (IrValue, Ty)) -> Result<(), String> {
+        enum Info {
+            Temp,
+            Scalar(DType),
+            Arr(DType),
+        }
+        let info = match &self.slots[slot] {
+            Slot::Temp => Info::Temp,
+            Slot::ScalarArray { dtype, .. } => Info::Scalar(*dtype),
+            Slot::Array { dtype, .. } => Info::Arr(*dtype),
+            _ => return Err("bad store target".into()),
+        };
+        match info {
+            Info::Temp => {
+                self.temp_tys[slot] = Some(val.1);
+                let base = if val.1 == Ty::F { self.p_ftemps } else { self.p_itemps };
+                self.bcx
+                    .ins()
+                    .store(MemFlags::new(), val.0, base, (slot * 8) as i32);
+                if let Some(mdt) = self.mat_dtypes[slot] {
+                    let zero = self.iconst(0);
+                    let bases = self.p_mat_ptrs;
+                    let mptr = self
+                        .bcx
+                        .ins()
+                        .load(ctypes::I64, MemFlags::new(), bases, (slot * 8) as i32);
+                    let has = self.bcx.ins().icmp(IntCC::NotEqual, mptr, zero);
+                    let body = self.bcx.create_block();
+                    let join = self.bcx.create_block();
+                    self.bcx.ins().brif(has, body, &[], join, &[]);
+                    self.bcx.switch_to_block(body);
+                    let pos = self.pos;
+                    let sz = self.iconst(dtype_elem_size(mdt));
+                    let off = self.bcx.ins().imul(pos, sz);
+                    let addr = self.bcx.ins().iadd(mptr, off);
+                    self.cast_store(addr, mdt, val)?;
+                    self.bcx.ins().jump(join, &[]);
+                    self.bcx.switch_to_block(join);
+                }
+                Ok(())
+            }
+            Info::Scalar(dt) => {
+                let base = self.slot_ptr(slot);
+                self.cast_store(base, dt, val)
+            }
+            Info::Arr(dt) => {
+                let eff = self.eff_index(slot)?;
+                let base = self.slot_ptr(slot);
+                let sz = self.iconst(dtype_elem_size(dt));
+                let off = self.bcx.ins().imul(eff, sz);
+                let addr = self.bcx.ins().iadd(base, off);
+                self.cast_store(addr, dt, val)
+            }
+        }
+    }
+
+    fn binop_ir(
+        &mut self,
+        op: Arith,
+        a: (IrValue, Ty),
+        b: (IrValue, Ty),
+    ) -> Result<(IrValue, Ty), String> {
+        if binop_result_ty(op, a.1, b.1) == Ty::F {
+            let x = self.to_f64(a);
+            let y = self.to_f64(b);
+            let v = match op {
+                Arith::Add => self.bcx.ins().fadd(x, y),
+                Arith::Sub => self.bcx.ins().fsub(x, y),
+                Arith::Mul => self.bcx.ins().fmul(x, y),
+                Arith::Div => self.bcx.ins().fdiv(x, y),
+                Arith::Pow => {
+                    let f = *self.frefs.get("pow").ok_or("no pow symbol")?;
+                    let c = self.bcx.ins().call(f, &[x, y]);
+                    self.bcx.inst_results(c)[0]
+                }
+                Arith::Mod => {
+                    let q = self.bcx.ins().fdiv(x, y);
+                    let fl = self.bcx.ins().floor(q);
+                    let prod = self.bcx.ins().fmul(y, fl);
+                    self.bcx.ins().fsub(x, prod)
+                }
+            };
+            Ok((v, Ty::F))
+        } else {
+            let v = match op {
+                Arith::Add => self.bcx.ins().iadd(a.0, b.0),
+                Arith::Sub => self.bcx.ins().isub(a.0, b.0),
+                Arith::Mul => self.bcx.ins().imul(a.0, b.0),
+                Arith::Mod => self.bcx.ins().srem(a.0, b.0),
+                _ => return Err("bad int binop".into()),
+            };
+            Ok((v, Ty::I))
+        }
+    }
+
+    fn cmp_ir(&mut self, op: Cmp, a: (IrValue, Ty), b: (IrValue, Ty)) -> (IrValue, Ty) {
+        let r = if a.1 == Ty::I && b.1 == Ty::I {
+            self.bcx.ins().icmp(int_cc(op), a.0, b.0)
+        } else {
+            let x = self.to_f64(a);
+            let y = self.to_f64(b);
+            self.bcx.ins().fcmp(float_cc(op), x, y)
+        };
+        let v = self.bcx.ins().uextend(ctypes::I64, r);
+        (v, Ty::B)
+    }
+
+    fn sign_ir(&mut self, a: (IrValue, Ty)) -> Result<(IrValue, Ty), String> {
+        let x = self.to_f64(a);
+        let isnan = self.bcx.ins().fcmp(FloatCC::NotEqual, x, x);
+        let nan_block = self.bcx.create_block();
+        let main_block = self.bcx.create_block();
+        let join_block = self.bcx.create_block();
+        let join_param = self.bcx.append_block_param(join_block, ctypes::F64);
+        let nan_val = self.fconst(f64::NAN);
+        self.bcx.ins().brif(isnan, nan_block, &[], main_block, &[]);
+        self.bcx.switch_to_block(nan_block);
+        self.bcx.ins().jump(join_block, &[BlockArg::Value(nan_val)]);
+        self.bcx.switch_to_block(main_block);
+        let zero = self.fconst(0.0);
+        let gt = self.bcx.ins().fcmp(FloatCC::GreaterThan, x, zero);
+        let lt = self.bcx.ins().fcmp(FloatCC::LessThan, x, zero);
+        let g = self.bcx.ins().uextend(ctypes::I64, gt);
+        let l = self.bcx.ins().uextend(ctypes::I64, lt);
+        let d = self.bcx.ins().isub(g, l);
+        let df = self.bcx.ins().fcvt_from_sint(ctypes::F64, d);
+        self.bcx.ins().jump(join_block, &[BlockArg::Value(df)]);
+        self.bcx.switch_to_block(join_block);
+        Ok((join_param, Ty::F))
+    }
+
+    fn call_ir(
+        &mut self,
+        func: u8,
+        args: Vec<(IrValue, Ty)>,
+    ) -> Result<(IrValue, Ty), String> {
+        match func {
+            0..=12 => {
+                let x = self.to_f64(args[0]);
+                if func == 3 {
+                    let v = self.bcx.ins().sqrt(x);
+                    return Ok((v, Ty::F));
+                }
+                let name = MATH1_NAMES[func as usize];
+                let f = *self.frefs.get(name).ok_or("missing libm symbol")?;
+                let c = self.bcx.ins().call(f, &[x]);
+                Ok((self.bcx.inst_results(c)[0], Ty::F))
+            }
+            13 => {
+                let x = self.to_f64(args[0]);
+                let v = self.bcx.ins().fabs(x);
+                Ok((v, Ty::F))
+            }
+            14 => self.sign_ir(args[0]),
+            15 => {
+                let a = self.to_f64(args[0]);
+                let lo = self.to_f64(args[1]);
+                let hi = self.to_f64(args[2]);
+                let c1 = self.bcx.ins().fcmp(FloatCC::LessThan, a, lo);
+                let t = self.bcx.ins().select(c1, lo, a);
+                let c2 = self.bcx.ins().fcmp(FloatCC::GreaterThan, t, hi);
+                let v = self.bcx.ins().select(c2, hi, t);
+                Ok((v, Ty::F))
+            }
+            16 => {
+                let v = self.to_i64(args[0]);
+                Ok((v, Ty::I))
+            }
+            17 => {
+                let x = self.to_f64(args[0]);
+                let c = self.bcx.ins().ceil(x);
+                let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, c);
+                Ok((v, Ty::I))
+            }
+            18 => {
+                let x = self.to_f64(args[0]);
+                let c = self.bcx.ins().floor(x);
+                let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, c);
+                Ok((v, Ty::I))
+            }
+            19 => {
+                let t = self.to_f64(args[0]);
+                let dt = self.to_f64(args[1]);
+                let c = self.fconst(1e-3);
+                let scaled = self.bcx.ins().fmul(c, dt);
+                let num = self.bcx.ins().fadd(t, scaled);
+                let q = self.bcx.ins().fdiv(num, dt);
+                let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, q);
+                Ok((v, Ty::I))
+            }
+            20 | 21 => {
+                let f = *self.frefs.get("brian_rand_draw").ok_or("missing rand symbol")?;
+                let prand = self.p_rand;
+                let which = self.iconst(if func == 20 { 1 } else { 0 });
+                let c = self.bcx.ins().call(f, &[prand, which]);
+                Ok((self.bcx.inst_results(c)[0], Ty::F))
+            }
+            _ => Err(format!("unknown func {func}")),
+        }
+    }
+
+    fn call_ta_ir(
+        &mut self,
+        slot: usize,
+        args: Vec<(IrValue, Ty)>,
+    ) -> Result<(IrValue, Ty), String> {
+        let (rows, cols, epsilon, k) = match &self.slots[slot] {
+            Slot::TimedArray {
+                rows,
+                cols,
+                epsilon,
+                k,
+                ..
+            } => (*rows, *cols, *epsilon, *k),
+            _ => return Err("call_ta on non-TimedArray slot".into()),
+        };
+        if cols == 0 && args.len() != 1 {
+            return Err("TimedArray 1-D expects 1 arg".into());
+        }
+        if cols != 0 && args.len() != 2 {
+            return Err("TimedArray 2-D expects 2 args".into());
+        }
+        let values = self.slot_ptr(slot);
+        let t = self.to_f64(args[0]);
+        let eps = self.fconst(epsilon);
+        let ts0 = self.bcx.ins().fdiv(t, eps);
+        let half = self.fconst(0.5);
+        let ts1 = self.bcx.ins().fadd(ts0, half);
+        let kk = self.fconst(k);
+        let ts2f = self.bcx.ins().fdiv(ts1, kk);
+        let ts = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, ts2f);
+        let zero = self.iconst(0);
+        let c_lo = self.bcx.ins().icmp(IntCC::SignedLessThan, ts, zero);
+        let ts_lo = self.bcx.ins().select(c_lo, zero, ts);
+        let maxv = self.iconst(rows as i64 - 1);
+        let c_hi = self.bcx.ins().icmp(IntCC::SignedGreaterThan, ts_lo, maxv);
+        let ts_c = self.bcx.ins().select(c_hi, maxv, ts_lo);
+        if cols == 0 {
+            let eight = self.iconst(8);
+            let off = self.bcx.ins().imul(ts_c, eight);
+            let addr = self.bcx.ins().iadd(values, off);
+            let v = self.bcx.ins().load(ctypes::F64, MemFlags::new(), addr, 0);
+            Ok((v, Ty::F))
+        } else {
+            let i = self.to_i64(args[1]);
+            let zero = self.iconst(0);
+            let c1 = self.bcx.ins().icmp(IntCC::SignedLessThan, i, zero);
+            let i1 = self.bcx.ins().select(c1, zero, i);
+            let maxc = self.iconst(cols as i64 - 1);
+            let c2 = self.bcx.ins().icmp(IntCC::SignedGreaterThan, i1, maxc);
+            let i_c = self.bcx.ins().select(c2, maxc, i1);
+            let cc = self.iconst(cols as i64);
+            let base = self.bcx.ins().imul(ts_c, cc);
+            let idx = self.bcx.ins().iadd(base, i_c);
+            let eight = self.iconst(8);
+            let off = self.bcx.ins().imul(idx, eight);
+            let addr = self.bcx.ins().iadd(values, off);
+            let loaded = self.bcx.ins().load(ctypes::F64, MemFlags::new(), addr, 0);
+            let v_lo = self.bcx.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, zero);
+            let v_hi = self.bcx.ins().icmp(IntCC::SignedLessThanOrEqual, i, maxc);
+            let valid = self.bcx.ins().band(v_lo, v_hi);
+            let nan = self.fconst(f64::NAN);
+            let v = self.bcx.ins().select(valid, loaded, nan);
+            Ok((v, Ty::F))
+        }
+    }
+}
+
+extern "C" {
+    fn exp(x: f64) -> f64;
+    fn log(x: f64) -> f64;
+    fn log10(x: f64) -> f64;
+    fn sin(x: f64) -> f64;
+    fn cos(x: f64) -> f64;
+    fn tan(x: f64) -> f64;
+    fn sinh(x: f64) -> f64;
+    fn cosh(x: f64) -> f64;
+    fn tanh(x: f64) -> f64;
+    fn asin(x: f64) -> f64;
+    fn acos(x: f64) -> f64;
+    fn atan(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+fn reg_fn1(b: &mut JITBuilder, name: &str, f: unsafe extern "C" fn(f64) -> f64) {
+    b.symbol(name, f as usize as *const u8);
+}
+fn reg_fn2(b: &mut JITBuilder, name: &str, f: unsafe extern "C" fn(f64, f64) -> f64) {
+    b.symbol(name, f as usize as *const u8);
+}
+
+fn compile_jit_program(
+    prog: &[Instr],
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    spec: DomainSpec,
+    mat_dtypes: &[Option<DType>],
+) -> Result<JitCompiled, String> {
+    let entries = simulate(prog, slots, temp_types)?;
+    let mut flag_builder = cranelift::settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| format!("{e}"))?;
+    flag_builder
+        .set("is_pic", "false")
+        .map_err(|e| format!("{e}"))?;
+    let flags = cranelift::settings::Flags::new(flag_builder);
+    let isa_builder = cranelift_native::builder().map_err(|msg| msg.to_string())?;
+    let isa = isa_builder
+        .finish(flags.clone())
+        .map_err(|e| format!("{e}"))?;
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    reg_fn1(&mut builder, "exp", exp);
+    reg_fn1(&mut builder, "log", log);
+    reg_fn1(&mut builder, "log10", log10);
+    reg_fn1(&mut builder, "sin", sin);
+    reg_fn1(&mut builder, "cos", cos);
+    reg_fn1(&mut builder, "tan", tan);
+    reg_fn1(&mut builder, "sinh", sinh);
+    reg_fn1(&mut builder, "cosh", cosh);
+    reg_fn1(&mut builder, "tanh", tanh);
+    reg_fn1(&mut builder, "asin", asin);
+    reg_fn1(&mut builder, "acos", acos);
+    reg_fn1(&mut builder, "atan", atan);
+    reg_fn2(&mut builder, "pow", pow);
+    {
+        let f: unsafe extern "C" fn(*mut RandState, i64) -> f64 = brian_rand_draw;
+        builder.symbol("brian_rand_draw", f as usize as *const u8);
+    }
+    let mut module = JITModule::new(builder);
+
+    let mut sig = module.make_signature();
+    for _ in 0..7 {
+        sig.params.push(AbiParam::new(ctypes::I64));
+    }
+    let func_id = module
+        .declare_function("brian_prog", Linkage::Local, &sig)
+        .map_err(|e| format!("{e}"))?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig.clone();
+    ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+
+    // Declare imported functions and record their FuncRefs.
+    let mut frefs: std::collections::HashMap<String, FuncRef> = std::collections::HashMap::new();
+    let decl1 = |module: &mut JITModule, bcx: &mut FunctionBuilder, name: &str, frefs: &mut std::collections::HashMap<String, FuncRef>| -> Result<(), String> {
+        let s = Signature {
+            params: vec![AbiParam::new(ctypes::F64)],
+            returns: vec![AbiParam::new(ctypes::F64)],
+            call_conv: sig.call_conv,
+        };
+        let id = module
+            .declare_function(name, Linkage::Import, &s)
+            .map_err(|e| format!("{e}"))?;
+        let fr = module.declare_func_in_func(id, &mut bcx.func);
+        frefs.insert(name.to_string(), fr);
+        Ok(())
+    };
+    for name in MATH1_NAMES {
+        if name != "sqrt" {
+            decl1(&mut module, &mut bcx, name, &mut frefs)?;
+        }
+    }
+    {
+        let s = Signature {
+            params: vec![AbiParam::new(ctypes::F64), AbiParam::new(ctypes::F64)],
+            returns: vec![AbiParam::new(ctypes::F64)],
+            call_conv: sig.call_conv,
+        };
+        let id = module
+            .declare_function("pow", Linkage::Import, &s)
+            .map_err(|e| format!("{e}"))?;
+        let fr = module.declare_func_in_func(id, &mut bcx.func);
+        frefs.insert("pow".to_string(), fr);
+    }
+    {
+        let s = Signature {
+            params: vec![AbiParam::new(ctypes::I64), AbiParam::new(ctypes::I64)],
+            returns: vec![AbiParam::new(ctypes::F64)],
+            call_conv: sig.call_conv,
+        };
+        let id = module
+            .declare_function("brian_rand_draw", Linkage::Import, &s)
+            .map_err(|e| format!("{e}"))?;
+        let fr = module.declare_func_in_func(id, &mut bcx.func);
+        frefs.insert("brian_rand_draw".to_string(), fr);
+    }
+
+    // Blocks: entry and header are created first (entry must head the
+    // layout), then exit, then one block per bytecode block start.
+    let entry_block = bcx.create_block();
+    let header = bcx.create_block();
+    bcx.append_block_param(header, ctypes::I64);
+    let exit_block = bcx.create_block();
+    let mut starts: Vec<usize> = entries.keys().copied().collect();
+    starts.sort_unstable();
+    let mut blocks: std::collections::HashMap<usize, Block> = std::collections::HashMap::new();
+    for pc in &starts {
+        let b = bcx.create_block();
+        bcx.append_block_param(b, ctypes::I64);
+        for ty in &entries[pc].stack {
+            bcx.append_block_param(b, cty(*ty));
+        }
+        blocks.insert(*pc, b);
+    }
+    bcx.append_block_params_for_function_params(entry_block);
+    let params: Vec<IrValue> = bcx.block_params(entry_block).to_vec();
+    let mut tr = Translator {
+        bcx,
+        slots,
+        spec,
+        frefs: &frefs,
+        mat_dtypes,
+        p_len: params[0],
+        p_slot_ptrs: params[1],
+        p_ftemps: params[2],
+        p_itemps: params[3],
+        p_domain: params[4],
+        p_rand: params[5],
+        p_mat_ptrs: params[6],
+        pos: params[1],
+        stack: Vec::new(),
+        temp_tys: Vec::new(),
+    };
+
+    tr.bcx.switch_to_block(entry_block);
+    let zero = tr.iconst(0);
+    tr.bcx.ins().jump(header, &[BlockArg::Value(zero)]);
+    tr.bcx.switch_to_block(header);
+    let hpos = tr.bcx.block_params(header)[0];
+    let plen = params[0];
+    let ge = tr.bcx.ins().icmp(IntCC::SignedGreaterThanOrEqual, hpos, plen);
+    tr.bcx
+        .ins()
+        .brif(ge, exit_block, &[], blocks[&0], &[BlockArg::Value(hpos)]);
+    tr.bcx.switch_to_block(exit_block);
+    tr.bcx.ins().return_(&[]);
+
+    for pc in &starts {
+        let block = blocks[pc];
+        tr.bcx.switch_to_block(block);
+        let bparams: Vec<IrValue> = tr.bcx.block_params(block).to_vec();
+        tr.pos = bparams[0];
+        tr.stack = bparams[1..]
+            .iter()
+            .copied()
+            .zip(entries[pc].stack.iter().copied())
+            .map(|(v, t)| (v, t))
+            .collect();
+        tr.temp_tys = entries[pc].temps.clone();
+        let mut cur = *pc;
+        loop {
+            if cur == prog.len() {
+                let one = tr.iconst(1);
+                let pos = tr.pos;
+                let np = tr.bcx.ins().iadd(pos, one);
+                tr.bcx.ins().jump(header, &[BlockArg::Value(np)]);
+                break;
+            }
+            if cur != *pc {
+                if let Some(&tb) = blocks.get(&cur) {
+                    let mut jargs: Vec<BlockArg> = Vec::with_capacity(tr.stack.len() + 1);
+                    jargs.push(BlockArg::Value(tr.pos));
+                    jargs.extend(tr.stack.iter().map(|(v, _)| BlockArg::Value(*v)));
+                    tr.bcx.ins().jump(tb, &jargs);
+                    break;
+                }
+            }
+            macro_rules! popv {
+                () => {
+                    tr.stack
+                        .pop()
+                        .ok_or_else(|| "stack underflow".to_string())?
+                };
+            }
+            macro_rules! jump_args {
+                () => {{
+                    let mut jargs: Vec<BlockArg> = Vec::with_capacity(tr.stack.len() + 1);
+                    jargs.push(BlockArg::Value(tr.pos));
+                    jargs.extend(tr.stack.iter().map(|(v, _)| BlockArg::Value(*v)));
+                    jargs
+                }};
+            }
+            match prog[cur] {
+                Instr::Const(v) => {
+                    let t = tr.const_ir(v);
+                    tr.stack.push(t);
+                    cur += 1;
+                }
+                Instr::Load(slot) => {
+                    let t = tr.load_slot(slot)?;
+                    tr.stack.push(t);
+                    cur += 1;
+                }
+                Instr::LoadIndex => {
+                    let v = tr.domain_value()?;
+                    tr.stack.push((v, Ty::I));
+                    cur += 1;
+                }
+                Instr::Dup => {
+                    let t = *tr.stack.last().ok_or("stack underflow")?;
+                    tr.stack.push(t);
+                    cur += 1;
+                }
+                Instr::Pop => {
+                    popv!();
+                    cur += 1;
+                }
+                Instr::Store { slot, cond } => {
+                    let v = popv!();
+                    match cond {
+                        Some(cs) => {
+                            let c = tr.load_slot(cs)?;
+                            let c8 = tr.to_bool_i8(c);
+                            let z = tr.iconst8(0);
+                            let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
+                            let body = tr.bcx.create_block();
+                            let join = tr.bcx.create_block();
+                            tr.bcx.ins().brif(isfalse, join, &[], body, &[]);
+                            tr.bcx.switch_to_block(body);
+                            tr.store_slot(slot, v)?;
+                            tr.bcx.ins().jump(join, &[]);
+                            tr.bcx.switch_to_block(join);
+                        }
+                        None => tr.store_slot(slot, v)?,
+                    }
+                    cur += 1;
+                }
+                Instr::StoreOp { slot, op, cond } => {
+                    let rhs = popv!();
+                    let cur_v = tr.load_slot(slot)?;
+                    let res = tr.binop_ir(op, cur_v, rhs)?;
+                    match cond {
+                        Some(cs) => {
+                            let c = tr.load_slot(cs)?;
+                            let c8 = tr.to_bool_i8(c);
+                            let z = tr.iconst8(0);
+                            let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
+                            let body = tr.bcx.create_block();
+                            let join = tr.bcx.create_block();
+                            tr.bcx.ins().brif(isfalse, join, &[], body, &[]);
+                            tr.bcx.switch_to_block(body);
+                            tr.store_slot(slot, res)?;
+                            tr.bcx.ins().jump(join, &[]);
+                            tr.bcx.switch_to_block(join);
+                        }
+                        None => tr.store_slot(slot, res)?,
+                    }
+                    cur += 1;
+                }
+                Instr::Jump(t) => {
+                    let jargs = jump_args!();
+                    tr.bcx.ins().jump(blocks[&t], &jargs);
+                    break;
+                }
+                Instr::JumpIfFalse(t) => {
+                    let v = popv!();
+                    let c8 = tr.to_bool_i8(v);
+                    let z = tr.iconst8(0);
+                    let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
+                    let jargs = jump_args!();
+                    let else_block = tr.bcx.create_block();
+                    tr.bcx
+                        .ins()
+                        .brif(isfalse, blocks[&t], &jargs, else_block, &[]);
+                    tr.bcx.switch_to_block(else_block);
+                    cur += 1;
+                }
+                Instr::JumpIfTrue(t) => {
+                    let v = popv!();
+                    let c8 = tr.to_bool_i8(v);
+                    let jargs = jump_args!();
+                    let else_block = tr.bcx.create_block();
+                    tr.bcx
+                        .ins()
+                        .brif(c8, blocks[&t], &jargs, else_block, &[]);
+                    tr.bcx.switch_to_block(else_block);
+                    cur += 1;
+                }
+                Instr::Neg => {
+                    let v = popv!();
+                    let r = match v.1 {
+                        Ty::F => {
+                            let nv = tr.bcx.ins().fneg(v.0);
+                            (nv, Ty::F)
+                        }
+                        _ => {
+                            let z = tr.iconst(0);
+                            let nv = tr.bcx.ins().isub(z, v.0);
+                            (nv, Ty::I)
+                        }
+                    };
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                Instr::Not => {
+                    let v = popv!();
+                    let c8 = tr.to_bool_i8(v);
+                    let z = tr.iconst8(0);
+                    let inv = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
+                    let r = tr.bcx.ins().uextend(ctypes::I64, inv);
+                    tr.stack.push((r, Ty::B));
+                    cur += 1;
+                }
+                Instr::BinOp(op) => {
+                    let b = popv!();
+                    let a = popv!();
+                    let r = tr.binop_ir(op, a, b)?;
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                Instr::Cmp(op) => {
+                    let b = popv!();
+                    let a = popv!();
+                    let r = tr.cmp_ir(op, a, b);
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                Instr::Call { func, argc } => {
+                    let n = argc as usize;
+                    if tr.stack.len() < n {
+                        return Err("stack underflow".into());
+                    }
+                    let args: Vec<(IrValue, Ty)> = tr.stack.split_off(tr.stack.len() - n);
+                    let r = tr.call_ir(func, args)?;
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                Instr::CallTa { slot, argc } => {
+                    let n = argc as usize;
+                    if tr.stack.len() < n {
+                        return Err("stack underflow".into());
+                    }
+                    let args: Vec<(IrValue, Ty)> = tr.stack.split_off(tr.stack.len() - n);
+                    let r = tr.call_ta_ir(slot, args)?;
+                    tr.stack.push(r);
+                    cur += 1;
+                }
+                _ => return Err("unsupported instruction for JIT".into()),
+            }
+        }
+    }
+    tr.bcx.seal_all_blocks();
+    let Translator { bcx, .. } = tr;
+    bcx.finalize();
+    cranelift::verify_function(&ctx.func, &flags).map_err(|e| format!("verify: {e}"))?;
+    module
+        .define_function(func_id, &mut ctx)
+        .map_err(|e| format!("{e}"))?;
+    module.clear_context(&mut ctx);
+    module
+        .finalize_definitions()
+        .map_err(|e| format!("{e}"))?;
+    let addr = module.get_finalized_function(func_id);
+    Ok(JitCompiled {
+        module,
+        func_addr: addr as usize,
+    })
+}
+
+impl Program {
+    #[allow(clippy::too_many_arguments)]
+    fn call_jit(
+        &self,
+        jit: &JitCompiled,
+        len: i64,
+        slot_ptrs: &[i64],
+        ftemps: &mut [f64],
+        itemps: &mut [i64],
+        domain_ptr: i64,
+        mat_ptrs: &[i64],
+    ) {
+        let f: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64) =
+            unsafe { std::mem::transmute(jit.func_addr) };
+        unsafe {
+            f(
+                len,
+                slot_ptrs.as_ptr() as i64,
+                ftemps.as_mut_ptr() as i64,
+                itemps.as_mut_ptr() as i64,
+                domain_ptr,
+                &self.rand as *const RandState as i64,
+                mat_ptrs.as_ptr() as i64,
+            )
+        }
+    }
+
+    fn sync_state_to_buffers(&self, state: &ExecState, ftemps: &mut [f64], itemps: &mut [i64]) {
+        for slot in 0..self.slots.len() {
+            if state.cur_kind[slot] == 3 {
+                match state.temps[slot] {
+                    Value::F(x) => ftemps[slot] = x,
+                    Value::I(x) => itemps[slot] = x,
+                    Value::B(b) => itemps[slot] = if b { 1 } else { 0 },
+                }
+            }
+        }
+    }
+
+    fn sync_buffers_to_state(&self, ftemps: &[f64], itemps: &[i64], state: &mut ExecState) {
+        for slot in 0..self.slots.len() {
+            if state.cur_kind[slot] == 3 {
+                match self.temp_types.get(slot).copied().flatten() {
+                    Some(Ty::F) => state.temps[slot] = Value::F(ftemps[slot]),
+                    Some(Ty::I) => state.temps[slot] = Value::I(itemps[slot]),
+                    Some(Ty::B) => state.temps[slot] = Value::B(itemps[slot] != 0),
+                    None => {}
+                }
+            }
+        }
     }
 }
 

@@ -12,6 +12,11 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.27", features = ["extension-module"] }
 numpy = "0.27"
+cranelift = { version = "=0.130.2", package = "cranelift-codegen" }
+cranelift-frontend = "=0.130.2"
+cranelift-jit = "=0.130.2"
+cranelift-module = "=0.130.2"
+cranelift-native = "=0.130.2"
 
 [profile.release]
 opt-level = 3

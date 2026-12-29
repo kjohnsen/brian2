@@ -210,10 +210,12 @@ def _const_tagged(value):
 
 
 class _BuiltProgram:
-    def __init__(self, scalar_prog, vector_prog, slots, slot_by_name, columnar_prog=None):
+    def __init__(self, scalar_prog, vector_prog, slots, slot_by_name,
+                 columnar_prog=None, temp_types=None):
         self.scalar_prog = scalar_prog
         self.vector_prog = vector_prog
         self.columnar_prog = columnar_prog
+        self.temp_types = temp_types
         self.slots = slots
         self.slot_by_name = slot_by_name
 
@@ -228,6 +230,11 @@ class _Builder:
         self.slots = []  # mutable lists until finalised
         self.slot_by_name = {}
         self._index_names = {}  # slot -> index variable name (array slots)
+        # Static types ('F'/'I'/'B') of temp slots, for the JIT translator.
+        # Any inconsistency disables JIT (temp_types becomes None) while the
+        # VM paths remain unaffected.
+        self.temp_types = {}
+        self._temp_types_ok = True
         # Slots are allocated lazily for variables actually referenced by the
         # statements (the variables dict may contain e.g. a monitor's 2-D
         # recorded arrays, which are handled Python-side by the template
@@ -271,6 +278,96 @@ class _Builder:
 
     def _slot_kind(self, slot_id):
         return self.slots[slot_id][0]
+
+    # -- static typing for the JIT translator --------------------------------
+    def _record_temp(self, slot_id, ty):
+        if not self._temp_types_ok or ty is None:
+            return
+        existing = self.temp_types.get(slot_id)
+        if existing is not None and existing != ty:
+            self._temp_types_ok = False
+        else:
+            self.temp_types[slot_id] = ty
+
+    def _slot_type(self, slot_id):
+        slot = self.slots[slot_id]
+        kind = slot[0]
+        if kind == "const":
+            return {"f": "F", "i": "I", "b": "B"}[slot[1]]
+        if kind in ("array", "scalar_array"):
+            return {"f64": "F", "f32": "F", "bool": "B"}.get(slot[1], "I")
+        if kind == "temp":
+            ty = self.temp_types.get(slot_id)
+            if ty is None:
+                raise _Unsupported(f"temp slot {slot_id} has no static type")
+            return ty
+        if kind == "timedarray":
+            return "F"
+        raise _Unsupported(f"slot kind {kind}")
+
+    def _infer(self, node, scalar_mode):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "B"
+            if isinstance(node.value, int):
+                return "I"
+            if isinstance(node.value, float):
+                return "F"
+            raise _Unsupported("constant type")
+        if isinstance(node, ast.Name):
+            if node.id == "i" and node.id not in self.slot_by_name:
+                return "I"
+            return self._slot_type(self._read_slot(node.id, scalar_mode))
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
+            lt = self._infer(node.left, scalar_mode)
+            rt = self._infer(node.right, scalar_mode)
+            if isinstance(node.op, ast.Div):
+                return "F"
+            return "I" if lt == "I" and rt == "I" else "F"
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                self._infer(node.operand, scalar_mode)
+                return "B"
+            ty = self._infer(node.operand, scalar_mode)
+            if isinstance(node.op, ast.USub) and ty == "B":
+                return "I"
+            return ty
+        if isinstance(node, ast.BoolOp):
+            for value in node.values:
+                self._infer(value, scalar_mode)
+            return "B"
+        if isinstance(node, ast.Compare):
+            self._infer(node.left, scalar_mode)
+            for comparator in node.comparators:
+                self._infer(comparator, scalar_mode)
+            return "B"
+        if isinstance(node, ast.IfExp):
+            self._infer(node.test, scalar_mode)
+            at = self._infer(node.body, scalar_mode)
+            bt = self._infer(node.orelse, scalar_mode)
+            if "F" in (at, bt):
+                return "F"
+            return "I" if "I" in (at, bt) else "B"
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.keywords:
+                raise _Unsupported("call type")
+            name = node.func.id
+            for arg in node.args:
+                self._infer(arg, scalar_mode)
+            if name in _MATH1 or name in ("rand", "randn", "clip"):
+                return "F"
+            if name in ("int", "ceil", "floor", "timestep"):
+                return "I"
+            var = self.variables.get(name)
+            if var is not None and _is_timedarray(var):
+                return "F"
+            raise _Unsupported(f"call type {name}")
+        raise _Unsupported(f"infer {type(node).__name__}")
+
+    def temp_types_list(self):
+        if not self._temp_types_ok:
+            return None
+        return [self.temp_types.get(i) for i in range(len(self.slots))]
 
     def _read_slot(self, name, scalar_mode):
         slot_id = self._ensure_slot(name)
@@ -418,6 +515,13 @@ class _Builder:
                     return
             t_prev = self._temp_slot()
             t_next = self._temp_slot()
+            try:
+                self._record_temp(t_prev, self._infer(node.left, scalar_mode))
+                self._record_temp(
+                    t_next, self._infer(node.comparators[0], scalar_mode)
+                )
+            except Exception:
+                self._temp_types_ok = False
             self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
             out.append(["store", t_prev, None])
             if columnar:
@@ -570,6 +674,11 @@ class _Builder:
                 tree = ast.parse(code.strip(), mode="eval")
             except SyntaxError as ex:
                 raise _Unsupported(f"unparseable expression {code!r}") from ex
+            expr_ty = None
+            try:
+                expr_ty = self._infer(tree.body, scalar_mode)
+            except Exception:
+                self._temp_types_ok = False
             self.compile_expr(tree.body, out, scalar_mode, columnar)
             cond_name = self.conditional_write.get(stmt.var)
             if cond_name is not None and scalar_mode:
@@ -580,6 +689,20 @@ class _Builder:
                 else None
             )
             slot_id = self._write_slot(stmt.var, scalar_mode)
+            if expr_ty is not None and self._slot_kind(slot_id) == "temp":
+                if stmt.op in ("+=", "-=", "*=", "/=", "**=", "%="):
+                    cur = self.temp_types.get(slot_id)
+                    if stmt.op == "/=":
+                        result_ty = "F"
+                    elif cur == "I" and expr_ty == "I":
+                        result_ty = "I"
+                    elif cur is None:
+                        result_ty = expr_ty
+                    else:
+                        result_ty = "F"
+                    self._record_temp(slot_id, result_ty)
+                else:
+                    self._record_temp(slot_id, expr_ty)
             if columnar and not scalar_mode and self._slot_kind(slot_id) == "scalar_array":
                 raise _Unsupported("vector store to scalar variable in columnar mode")
             if stmt.op in (":=", "="):
@@ -619,7 +742,12 @@ def _build_program(captured, variables, variable_indices, owner, device):
         columnar_prog = None
     slots = builder.finalize_slots()
     return _BuiltProgram(
-        scalar_prog, vector_prog, slots, dict(builder.slot_by_name), columnar_prog
+        scalar_prog,
+        vector_prog,
+        slots,
+        dict(builder.slot_by_name),
+        columnar_prog,
+        builder.temp_types_list(),
     )
 
 
@@ -724,19 +852,23 @@ class RustCodeObject(CodeObject):
         self._built = built
         ext = _load_extension()
         device = self.device
+        self._scratches = {}
+        self._materialize = []
+        self._materialize_spec = []
+        self._setup_materialize(built)
         self._program = ext.compile_program(
             built.scalar_prog,
             built.vector_prog,
             built.columnar_prog,
             built.slots,
+            built.temp_types,
+            self._domain_spec(),
+            self._materialize_spec,
             device.rand_buffer,
             device.rand_buffer_index,
             device.randn_buffer,
             device.randn_buffer_index,
         )
-        self._scratches = {}
-        self._materialize = []
-        self._setup_materialize(built)
 
     # -- helpers ------------------------------------------------------------
     def _setup_materialize(self, built):
@@ -767,6 +899,22 @@ class RustCodeObject(CodeObject):
             slot_id = built.slot_by_name.get(name)
             if slot_id is not None:
                 self._materialize.append((slot_id, self._scratches[name]))
+                var = self.variables[name]
+                self._materialize_spec.append((slot_id, _dtype_tag(var.dtype)))
+
+    def _domain_spec(self):
+        """Domain array dtype for JIT compilation, or None to disable JIT."""
+        template = self.template_name
+        if template in ("stateupdate", "threshold"):
+            return "range"
+        var = None
+        if template in ("reset", "spikemonitor"):
+            var = self._template_kwds.get("eventspace_variable")
+        elif template == "statemonitor":
+            var = self.variables.get("_indices")
+        if var is None:
+            return None
+        return {4: "i32", 8: "i64"}.get(np.dtype(var.dtype).itemsize)
 
     def _scalar_value(self, varname):
         var = self.variables[varname]

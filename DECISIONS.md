@@ -123,6 +123,44 @@ Rust vs 0.20 s numpy and 2.67 s Cython, of which ~2.6 s is compilation.)
   code in-process from the same bytecode; still zero user-visible
   compilation step).
 
+## Milestone: in-process Cranelift JIT (branch `rust-vm-target`)
+
+The scalar/vector bytecode is now also translated, in-process at
+`compile_program` time, to native code with Cranelift 0.130 (no files, no
+external toolchain, no per-model compilation step visible to the user).
+Each program becomes one per-element loop function
+`(len, slot_ptrs, ftemps, itemps, domain_ptr, rand_state, mat_ptrs)`; temps
+live in per-execute f64/i64 buffers, materialized temps also write cast
+values to their scratch arrays per element, and `rand()`/`randn()` call
+back into a Rust draw helper that shares the device buffers (same refill
+protocol and draw order as the Cython target). Python supplies static
+temp-slot types and the domain kind (range / int32 / int64 array) baked
+into the compiled code; any unsupported construct (fused columnar ops,
+integer `pow`, type-merge mismatch, verifier errors) silently disables
+the JIT for that program and execution falls back to columnar/scalar VM.
+Float→int conversions use Cranelift's saturating conversions, matching
+Rust `as` semantics.
+
+Results (`dev/bench_rust_target.py`, same models as above):
+
+* Parity tests still 10/10 bit-exact vs strict Cython, including the
+  seeded stochastic model (draw order preserved through the JIT).
+* Steady-state N=10000: 0.236 s (columnar was 0.296 s; numpy 0.221 s;
+  Cython 0.113 s). N=100000: 0.189 s, now *faster than numpy* (0.204 s)
+  because the JIT loop needs no temporary arrays.
+* Stochastic model (randn in stateupdate, short-circuit rand in
+  threshold; previously scalar-VM bound): 0.62 s vs 1.97 s for the
+  columnar+VM fallback.
+* End-to-end fresh process: 0.17 s wall vs numpy 0.20 s, Cython 2.7 s.
+
+The JIT loop is scalar (Cranelift does not autovectorize), so on simple
+neuron arithmetic it roughly ties numpy steady-state and remains ~2×
+behind Cython; its wins are zero compile time, better large-N scaling,
+and short-circuit/random-heavy code paths. Set
+`BRIAN_RUST_JIT_DEBUG=1` to log per-program JIT compilation outcomes.
+The columnar engine remains as fallback and for future synapse work,
+where gather/scatter may favour it.
+
 ## Build and run
 
 ```sh
