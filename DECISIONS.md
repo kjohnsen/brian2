@@ -664,9 +664,26 @@ dispatcher. Measured neutral at 1M serial (A1 had already
 parallelized the pass it eliminates) but kept: it is the
 standalone-shaped design, removes a full-array pass on the serial
 path, and the normal kernel still drives parallel/fallback.
-Kill switch BRIAN_RUST_NO_DIRECT=1. Branch-guarded reset fusion
-deferred: with reset parallel over sparse eventspaces it is
-expected <5%; revisit only on a profile showing otherwise.
+Kill switch BRIAN_RUST_NO_DIRECT=1.
+
+Branch-guarded reset fusion: NOT built. Gate measured by
+amplification ablation (serial canonical 1M): replacing reset
+`v=0` with `sin+cos+exp+log` per spike (2.87M spikes) adds only
+~0.04s on 0.68s (~6% at ~50x per-spike work), bounding the real
+reset pass at ~0.1% — far below the expert's 5% threshold.
+Fusion's disjointness proof (vs synapses readers between
+threshold and reset) and guarded-emission complexity are not
+justified at that share.
+
+Full Brian2 suite soak under target="rust" + BRIAN_RUST_PARALLEL=1
+(xdist -n 8, all 37 test files): clean except pre-existing
+test_clear_cache (fails under default target too) and test_GSL
+(rust target does not implement the GSL stateupdater; clean
+NotImplementedError — documented limitation, passes under
+default target). Post-A/B re-benches: synapses rust 0.177s vs
+Cython 0.148s; COBA 0.356s vs 0.312s; HH 5k strict 0.535s (exp
+libm-bound; FASTMATH ~0.22s); Cleo tutorial unchanged (rust
+14.7s ≈ NumPy, spikes bit-identical vs Cython).
 
 Also fixed (found via the env-gated `BRIAN_RUST_DUMP_AVX` kernel
 dump hook): the FASTMATH timestep reciprocal divided dt by 1.0
