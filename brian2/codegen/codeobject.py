@@ -252,7 +252,12 @@ def _gather_compiler_kwds(function, codeobj_class):
         A dictionary with the compiler arguments, a list of values for each
         key.
     """
-    implementation = function.implementations[codeobj_class]
+    try:
+        implementation = function.implementations[codeobj_class]
+    except KeyError:
+        # Function handled natively by the target without a registered
+        # implementation (see the check in `create_runner_codeobj`)
+        return _merge_compiler_kwds([])
     all_kwds = [implementation.compiler_kwds]
     if implementation.dependencies is not None:
         for dependency in implementation.dependencies.values():
@@ -396,6 +401,15 @@ def create_runner_codeobj(
             f"generation template '{template_name}'"
         )
 
+    # A code generation target may declare a fallback target for templates
+    # it does not support (e.g. the Rust runtime target, see
+    # ``brian2.codegen.runtime.rust_rt``)
+    fallback_class = getattr(codeobj_class, "fallback_codeobj_class", None)
+    if fallback_class is not None and not codeobj_class.supports_template(
+        template_name
+    ):
+        codeobj_class = fallback_class
+
     conditional_write_variables = {}
     # Add all the "conditional write" variables
     for var in variables.values():
@@ -451,6 +465,20 @@ def create_runner_codeobj(
 
                 if codeobj_class is NumpyCodeObject:
                     value.implementations.add_numpy_implementation(value.pyfunc)
+                elif (
+                    getattr(codeobj_class, "fallback_codeobj_class", None) is not None
+                    and not codeobj_class.supports_function(value)
+                ):
+                    # The target declares a fallback target (see above)
+                    codeobj_class = codeobj_class.fallback_codeobj_class
+                elif (
+                    getattr(codeobj_class, "fallback_codeobj_class", None) is not None
+                    and codeobj_class.supports_function(value)
+                ):
+                    # The target handles this function itself (e.g. the Rust
+                    # VM's TimedArray support) without a registered
+                    # implementation; nothing more to do.
+                    pass
                 else:
                     raise NotImplementedError(
                         f"Cannot use function '{varname}': {ex}"

@@ -16,6 +16,7 @@ prefs.register_preferences(
 logger = get_logger(__name__)
 
 from .numpy_rt import *
+from .rust_rt import *
 
 try:
     from .cython_rt import *

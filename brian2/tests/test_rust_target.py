@@ -1,0 +1,285 @@
+"""Tests for the Rust runtime target (`prefs.codegen.target = "rust"`).
+
+The Rust target is a bytecode-VM interpreter: it executes Brian2's
+operations with a pre-compiled Rust extension and compiles no model code.
+These tests pin its contract:
+
+* bit-exact agreement with the Cython target compiled with strict IEEE
+  floating point (``-ffp-contract=off``, no ``-ffast-math``);
+* only ULP-level differences against Brian2's default Cython build, which
+  uses ``-ffast-math`` (FMA contraction etc.);
+* seeded stochastic runs draw from the device's shared rand/randn buffers,
+  in the same order as the Cython target;
+* operations the VM does not support fall back to the numpy target.
+
+Run with:  python -m pytest brian2/tests/test_rust_target.py -v
+Requires the extension built by ``dev/build_rust_rt.sh``.
+"""
+
+import sys
+from contextlib import contextmanager
+
+import numpy as np
+import pytest
+
+pytest.importorskip("brian2._rustrt", reason="Rust extension not built")
+
+import brian2 as b2
+from brian2 import ms
+from brian2.codegen.runtime.numpy_rt.numpy_rt import NumpyCodeObject
+from brian2.codegen.runtime.rust_rt.rust_rt import RustCodeObject
+
+STRICT_CYTHON_ARGS = ["-w", "-O3", "-march=native", "-std=c++17", "-ffp-contract=off"]
+requires_strict_cython = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="strict-IEEE flags only defined for Linux GCC/Clang here",
+)
+
+
+@contextmanager
+def target(name, strict=False):
+    old_target = b2.prefs.codegen.target
+    old_args = b2.prefs.codegen.cpp.extra_compile_args
+    b2.start_scope()
+    b2.prefs.codegen.target = name
+    if strict:
+        b2.prefs.codegen.cpp.extra_compile_args = STRICT_CYTHON_ARGS
+    try:
+        yield
+    finally:
+        b2.prefs.codegen.target = old_target
+        b2.prefs.codegen.cpp.extra_compile_args = old_args
+
+
+def lif_model(target_name, strict=False, **group_kwds):
+    with target(target_name, strict=strict):
+        eqs = group_kwds.pop("eqs", "dv/dt = (-v + 2.0)/(10*ms) : 1")
+        G = b2.NeuronGroup(
+            100, eqs, threshold="v>1.5", reset="v=0", refractory=5 * ms,
+            method=group_kwds.pop("method", "euler"), **group_kwds,
+        )
+        G.v = np.linspace(0, 2, 100)
+        M = b2.SpikeMonitor(G)
+        S = b2.StateMonitor(G, "v", record=[0, 50, 99])
+        net = b2.Network(G, M, S)
+        net.run(100 * ms)
+        return (
+            np.asarray(M.i), np.asarray(M.t), np.asarray(S.v), np.asarray(S.t),
+            type(G.state_updater.codeobj),
+        )
+
+
+def test_rust_target_registered():
+    assert RustCodeObject.class_name == "rust"
+    assert RustCodeObject.is_available()
+    assert RustCodeObject.supports_template("stateupdate")
+    assert not RustCodeObject.supports_template("synapses")
+
+
+@requires_strict_cython
+def test_deterministic_bit_exact_vs_strict_cython():
+    ri, rt, rv, rst, rcls = lif_model("rust")
+    ci, ct, cv, cst, _ = lif_model("cython", strict=True)
+    assert rcls is RustCodeObject
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+    assert np.array_equal(rst, cst)
+
+
+def test_default_cython_agrees_to_ulp():
+    # Brian2's default Cython build uses -ffast-math; expect identical
+    # spike trains and ULP-level voltage differences, not bit equality.
+    ri, rt, rv, _, _ = lif_model("rust")
+    ci, ct, cv, _, _ = lif_model("cython")
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    np.testing.assert_allclose(rv, cv, rtol=0, atol=1e-12)
+
+
+def stochastic_model(target_name, strict=False):
+    with target(target_name, strict=strict):
+        G = b2.NeuronGroup(
+            50,
+            "dv/dt = (randn()*2.0 - v/10)/(10*ms) : 1",
+            threshold="v > 0.8 and rand() < 0.5",
+            reset="v = -0.5",
+            method="euler",
+        )
+        G.v = 0.0
+        M = b2.SpikeMonitor(G)
+        S = b2.StateMonitor(G, "v", record=[0, 1, 2])
+        net = b2.Network(G, M, S)
+        b2.seed(42)
+        net.run(200 * ms)
+        return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+
+@requires_strict_cython
+def test_stochastic_seeded_bit_exact_vs_strict_cython():
+    ri, rt, rv = stochastic_model("rust")
+    ci, ct, cv = stochastic_model("cython", strict=True)
+    assert len(ri) > 0  # the rand() threshold path really spiked
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+@requires_strict_cython
+@pytest.mark.parametrize("method", ["rk4", "exponential_euler"])
+def test_other_integrators_bit_exact(method):
+    eqs = """
+    dv/dt = (-v + 0.5*sin(2*pi*t/(20*ms)))/(10*ms) : 1
+    dw/dt = (-w + v)/(5*ms) : 1
+    """
+
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                30, eqs, threshold="v>0.8", reset="v=0; w=0", method=method
+            )
+            G.v = np.linspace(0, 1, 30)
+            G.w = 0.2
+            M = b2.SpikeMonitor(G)
+            S = b2.StateMonitor(G, ["v", "w"], record=[0, 29])
+            b2.Network(G, M, S).run(100 * ms)
+            return (
+                np.asarray(M.i), np.asarray(M.t),
+                np.asarray(S.v), np.asarray(S.w),
+            )
+
+    ri, rt, rv, rw = build("rust")
+    ci, ct, cv, cw = build("cython", strict=True)
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+    assert np.array_equal(rw, cw)
+
+
+@requires_strict_cython
+def test_timedarray_bit_exact():
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            ta1 = b2.TimedArray(np.sin(np.arange(200)) * 0.5 + 0.6, dt=ms)
+            ta2 = b2.TimedArray(
+                np.tile(np.linspace(0, 1, 40)[:, None], (1, 20)), dt=5 * ms
+            )
+            eqs = """
+            dv/dt = (-v + u1 + u2)/(10*ms) : 1
+            u1 = ta1(t) : 1 (constant over dt)
+            u2 = ta2(t, i) : 1 (constant over dt)
+            """
+            G = b2.NeuronGroup(
+                20, eqs, threshold="v>1.2", reset="v=0", method="euler"
+            )
+            G.v = 0.1
+            M = b2.SpikeMonitor(G)
+            S = b2.StateMonitor(G, "v", record=True)
+            b2.Network(G, M, S).run(50 * ms)
+            return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+    ri, rt, rv = build("rust")
+    ci, ct, cv = build("cython", strict=True)
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+@requires_strict_cython
+def test_subgroup_monitor_bit_exact():
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            eqs = """
+            dv/dt = (-v + 0.5*sin(2*pi*t/(20*ms)))/(10*ms) : 1
+            dw/dt = (-w + v)/(5*ms) : 1
+            """
+            G = b2.NeuronGroup(
+                30, eqs, threshold="v>0.8", reset="v=0; w=0", method="euler"
+            )
+            G.v = np.linspace(0, 1, 30)
+            G.w = 0.2
+            grp = G[5:22]
+            M = b2.SpikeMonitor(grp)
+            S = b2.StateMonitor(grp, ["v", "w"], record=[0, 16])
+            b2.Network(G, grp, M, S).run(100 * ms)
+            return (
+                np.asarray(M.i), np.asarray(M.t),
+                np.asarray(S.v), np.asarray(S.w),
+            )
+
+    ri, rt, rv, rw = build("rust")
+    ci, ct, cv, cw = build("cython", strict=True)
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+    assert np.array_equal(rw, cw)
+
+
+def _poisson_model(target_name):
+    with target(target_name):
+        G = b2.NeuronGroup(
+            20,
+            """
+            dv/dt = (poisson(10) - v/10)/(10*ms) : 1
+            s : 1
+            """,
+            threshold="v>2",
+            reset="v=0",
+            method="euler",
+        )
+        G.v = 0.0
+        G.s = 0.0
+        M = b2.SpikeMonitor(G)
+        # run_regularly abstract code uses the stateupdate template, which
+        # the VM does implement
+        G.run_regularly("s += 1", dt=10 * ms)
+        net = b2.Network(G, M)
+        b2.seed(7)
+        net.run(100 * ms)
+        return (
+            np.asarray(M.i), np.asarray(M.t), np.asarray(G.s).copy(),
+            type(G.state_updater.codeobj), type(G.thresholder["spike"].codeobj),
+        )
+
+
+def test_unsupported_function_falls_back_per_operation():
+    # poisson() is not implemented by the VM: the state updater must fall
+    # back to numpy while threshold/reset stay on the VM, giving identical
+    # results to the pure numpy target.
+    ri, rt, rs, rsu, _ = _poisson_model("rust")
+    ni, nt, ns, _, _ = _poisson_model("numpy")
+    assert rsu is NumpyCodeObject
+    assert np.array_equal(ri, ni)
+    assert np.array_equal(rt, nt)
+    assert np.array_equal(rs, ns)
+    assert np.all(rs == 10)  # run_regularly ticked every 10 ms for 100 ms
+
+
+def test_synapses_fall_back_and_still_match_numpy():
+    # Synapses are milestone 2: until then their operations fall back to
+    # numpy per operation, while neuron operations run on the VM.
+    def build(target_name):
+        with target(target_name):
+            G = b2.NeuronGroup(
+                10, "dv/dt = (-v)/(10*ms) : 1", threshold="v>1", reset="v=0"
+            )
+            G.v = np.linspace(0.5, 1.5, 10)
+            S = b2.Synapses(G, G, "w : 1", on_pre="v_post += w")
+            S.connect(i=[0, 1, 2], j=[3, 4, 5])
+            S.w = [0.3, 0.4, 0.5]
+            M = b2.SpikeMonitor(G)
+            net = b2.Network(G, S, M)
+            net.run(50 * ms)
+            syn_classes = {
+                type(o.codeobj).__name__
+                for o in S.contained_objects
+                if getattr(o, "codeobj", None) is not None
+            }
+            return np.asarray(M.i), np.asarray(M.t), syn_classes
+
+    ri, rt, rclasses = build("rust")
+    ni, nt, _ = build("numpy")
+    assert "NumpyCodeObject" in rclasses  # synapse ops fell back
+    assert np.array_equal(ri, ni)
+    assert np.array_equal(rt, nt)

@@ -1,0 +1,730 @@
+"""
+Module providing `RustCodeObject`, a runtime target executing Brian2
+operations with a pre-compiled Rust bytecode VM instead of compiled code.
+
+How it fits into Brian2's architecture: like the numpy and Cython targets,
+this is a `CodeObject` class plus a `CodeGenerator`. The generator reuses the
+base class's scalar/vector statement split (via `make_statements`) but keeps
+the statements as-is instead of rendering them to a target language. A
+per-template callable captures those statement lists (instead of rendering a
+text template), and the code object compiles them to bytecode for the Rust
+extension `brian2._rustrt`. Execution is per operation: the Python timestep
+loop owns scheduling (so Python operations such as `run_regularly` keep
+working unchanged), and each supported operation calls into Rust once per
+timestep.
+
+Fallback: operations whose template or expressions the VM cannot handle are
+executed by the numpy target instead (per operation, results unchanged).
+"""
+
+import ast
+import numbers
+
+import numpy as np
+
+from brian2.core.functions import DEFAULT_FUNCTIONS
+from brian2.core.preferences import BrianPreference, prefs
+from brian2.core.variables import (
+    ArrayVariable,
+    AuxiliaryVariable,
+    Constant,
+    DynamicArrayVariable,
+    Subexpression,
+)
+from brian2.utils.logger import get_logger
+
+from ...codeobject import CodeObject, check_compiler_kwds
+from ...generators.base import CodeGenerator
+from ...targets import codegen_targets
+
+__all__ = ["RustCodeObject"]
+
+logger = get_logger(__name__)
+
+prefs.register_preferences(
+    "codegen.runtime.rust",
+    "Rust runtime codegen preferences",
+    discard_units=BrianPreference(
+        default=False,
+        docs="""
+        Whether to change the namespace of user-specified functions to remove
+        units (unused by the Rust target, registered for consistency).
+        """,
+    ),
+)
+
+
+class _Unsupported(Exception):
+    """Raised when the VM cannot compile an operation; triggers fallback."""
+
+
+# Function ids shared with the Rust extension (see rust/src/lib.rs).
+_FUNC_IDS = {
+    name: i
+    for i, name in enumerate(
+        [
+            "exp", "log", "log10", "sqrt", "sin", "cos", "tan",
+            "sinh", "cosh", "tanh", "arcsin", "arccos", "arctan",
+            "abs", "sign", "clip", "int", "ceil", "floor",
+            "timestep", "rand", "randn",
+        ]
+    )
+}
+SUPPORTED_FUNCTIONS = frozenset(_FUNC_IDS)
+_MATH1 = frozenset(list(_FUNC_IDS)[:15])  # one-argument math functions
+
+
+def _is_timedarray(var):
+    return (
+        type(var).__name__ == "TimedArray"
+        and hasattr(var, "values")
+        and hasattr(var, "dt")
+    )
+
+
+class RustCodeGenerator(CodeGenerator):
+    """Generator that keeps statements untranslated for the VM compiler."""
+
+    class_name = "rust"
+
+    def translate(self, code, dtype):
+        # Stash the abstract code so that a fallback code object can be
+        # constructed through the standard device machinery if needed.
+        self._abstract_code = code
+        return super().translate(code, dtype)
+
+    def translate_one_statement_sequence(self, statements, scalar=False):
+        # The base class has already split scalar/vector statements; the VM
+        # compiler consumes the Statement objects directly.
+        return list(statements)
+
+
+class _CapturedCode:
+    """Statement lists captured instead of a rendered text template."""
+
+    def __init__(self, scalar_code, vector_code, generator, template_kwds):
+        self.scalar_code = scalar_code
+        self.vector_code = vector_code
+        self.generator = generator
+        self.template_kwds = template_kwds
+
+
+class _RustTemplate:
+    """Stand-in for a text template: mirrors the attributes the generic
+    code-object machinery reads, and captures statements when called."""
+
+    def __init__(self, variables, iterate_all, allows_scalar_write, source):
+        self.variables = set(variables)
+        self.iterate_all = set(iterate_all)
+        self.allows_scalar_write = bool(allows_scalar_write)
+        self.template_source = source
+
+    def __call__(
+        self,
+        scalar_code,
+        vector_code,
+        owner=None,
+        variables=None,
+        codeobj_name=None,
+        variable_indices=None,
+        get_array_name=None,
+        **kwds,
+    ):
+        generator = getattr(get_array_name, "__self__", None)
+        return _CapturedCode(scalar_code, vector_code, generator, kwds)
+
+
+# Mirrors the USES_VARIABLES / ITERATE_ALL / ALLOWS_SCALAR_WRITE headers of
+# the corresponding numpy templates.
+_TEMPLATES = {
+    "stateupdate": ({"N"}, {"_idx"}, True),
+    "threshold": ({"N"}, {"_idx"}, False),
+    "reset": (set(), set(), False),
+    "statemonitor": ({"t", "_clock_t", "_indices"}, set(), False),
+    "spikemonitor": (
+        {"N", "count", "_clock_t", "_source_start", "_source_stop", "_source_N"},
+        set(),
+        False,
+    ),
+}
+SUPPORTED_TEMPLATES = frozenset(_TEMPLATES)
+
+
+class _RustTemplater:
+    """Attribute access yields a _RustTemplate for any template name.
+
+    For names not implemented by the VM, attributes are mirrored from the
+    numpy template (so variable resolution proceeds identically); the
+    fallback hook in `create_runner_codeobj` then reroutes the operation to
+    the numpy target before any code object is built.
+    """
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name in _TEMPLATES:
+            variables, iterate_all, allows = _TEMPLATES[name]
+            return _RustTemplate(variables, iterate_all, allows, f"<rust:{name}>")
+        from brian2.codegen.runtime.numpy_rt.numpy_rt import NumpyCodeObject
+
+        numpy_template = getattr(NumpyCodeObject.templater, name, None)
+        if numpy_template is None:
+            return None
+        return _RustTemplate(
+            numpy_template.variables,
+            numpy_template.iterate_all,
+            numpy_template.allows_scalar_write,
+            numpy_template.template_source,
+        )
+
+
+_BINOPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul",
+           ast.Div: "div", ast.Pow: "pow", ast.Mod: "mod"}
+_CMPOPS = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge",
+           ast.Eq: "eq", ast.NotEq: "ne"}
+
+
+def _dtype_tag(dtype):
+    dt = np.dtype(dtype)
+    kind = (dt.kind, dt.itemsize)
+    table = {
+        ("f", 8): "f64", ("f", 4): "f32",
+        ("i", 8): "i64", ("i", 4): "i32", ("i", 2): "i16", ("i", 1): "i8",
+        ("u", 8): "u64", ("u", 4): "u32", ("u", 2): "u16", ("u", 1): "u8",
+        ("b", 1): "bool",
+    }
+    if kind not in table:
+        raise _Unsupported(f"unsupported dtype {dtype}")
+    return table[kind]
+
+
+def _const_tagged(value):
+    if isinstance(value, (bool, np.bool_)):
+        return ("b", bool(value))
+    if isinstance(value, numbers.Integral):
+        return ("i", int(value))
+    if isinstance(value, numbers.Real):
+        return ("f", float(value))
+    raise _Unsupported(f"unsupported constant {value!r}")
+
+
+class _BuiltProgram:
+    def __init__(self, scalar_prog, vector_prog, slots, slot_by_name):
+        self.scalar_prog = scalar_prog
+        self.vector_prog = vector_prog
+        self.slots = slots
+        self.slot_by_name = slot_by_name
+
+
+class _Builder:
+    def __init__(self, variables, variable_indices, conditional_write, owner, device):
+        self.variables = variables
+        self.variable_indices = dict(variable_indices)
+        self.conditional_write = conditional_write
+        self.owner = owner
+        self.device = device
+        self.slots = []  # mutable lists until finalised
+        self.slot_by_name = {}
+        self._index_names = {}  # slot -> index variable name (array slots)
+        # Slots are allocated lazily for variables actually referenced by the
+        # statements (the variables dict may contain e.g. a monitor's 2-D
+        # recorded arrays, which are handled Python-side by the template
+        # glue and never referenced from statements).
+
+    def _ensure_slot(self, name):
+        if name in self.slot_by_name:
+            return self.slot_by_name[name]
+        var = self.variables.get(name)
+        if var is None:
+            # A temporary defined by an earlier ``:=`` statement
+            # (make_statements does not add these to the variables dict)
+            return self._temp_slot(name)
+        if isinstance(var, Constant):
+            tag, value = _const_tagged(var.get_value())
+            return self._add_slot(name, ["const", tag, value])
+        if isinstance(var, ArrayVariable):
+            arr = np.asarray(self.device.get_value(var))
+            kind = "scalar_array" if getattr(var, "scalar", False) else "array"
+            slot = self._add_slot(
+                name,
+                [kind, _dtype_tag(var.dtype), arr,
+                 bool(isinstance(var, DynamicArrayVariable)), -1],
+            )
+            self._index_names[slot] = self.variable_indices.get(name, "_idx")
+            return slot
+        if isinstance(var, (AuxiliaryVariable, Subexpression)):
+            return self._temp_slot(name, getattr(var, "dtype", None))
+        raise _Unsupported(f"cannot access variable {name} of type {type(var)}")
+
+    def _add_slot(self, name, slot):
+        slot_id = len(self.slots)
+        self.slots.append(slot)
+        if name is not None:
+            self.slot_by_name[name] = slot_id
+        return slot_id
+
+    def _temp_slot(self, name=None, dtype=None):
+        tag = _dtype_tag(dtype) if dtype is not None else None
+        return self._add_slot(name, ["temp", tag])
+
+    def _slot_kind(self, slot_id):
+        return self.slots[slot_id][0]
+
+    def _read_slot(self, name, scalar_mode):
+        slot_id = self._ensure_slot(name)
+        if self._slot_kind(slot_id) == "timedarray":
+            raise _Unsupported(f"TimedArray {name} used as a value")
+        if scalar_mode and self._slot_kind(slot_id) == "array":
+            raise _Unsupported(f"vector variable {name} in scalar statement")
+        return slot_id
+
+    def _write_slot(self, name, scalar_mode):
+        if name == "i" and name not in self.slot_by_name:
+            raise _Unsupported("cannot write to index i")
+        slot_id = self._ensure_slot(name)
+        if self._slot_kind(slot_id) in ("const", "timedarray"):
+            raise _Unsupported(f"cannot write to {name}")
+        return slot_id
+
+    def _timedarray_slot(self, name, var):
+        if name in self.slot_by_name:
+            return self.slot_by_name[name]
+        from brian2.input.timedarray import _find_K
+
+        clock = getattr(self.owner, "clock", None) or getattr(self.owner, "_clock")
+        K = _find_K(float(clock.dt_), float(var.dt))
+        values = np.ascontiguousarray(var.values, dtype=np.float64)
+        if values.ndim == 1:
+            slot = ["timedarray", values.ravel(), len(values), 0, float(var.dt), int(K)]
+        elif values.ndim == 2:
+            slot = ["timedarray", values.ravel(), values.shape[0], values.shape[1],
+                    float(var.dt), int(K)]
+        else:
+            raise _Unsupported("TimedArray with >2 dimensions")
+        return self._add_slot(name, slot)
+
+    def finalize_slots(self):
+        for slot_id, idx_name in list(self._index_names.items()):
+            if idx_name in ("_idx", "0"):
+                continue
+            self.slots[slot_id][4] = self._ensure_slot(idx_name)
+        return [tuple(s) for s in self.slots]
+
+    # -- expression compilation -------------------------------------------
+    def compile_expr(self, node, out, scalar_mode):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                out.append(["const", "b", node.value])
+            elif isinstance(node.value, int):
+                out.append(["const", "i", node.value])
+            elif isinstance(node.value, float):
+                out.append(["const", "f", node.value])
+            else:
+                raise _Unsupported(f"unsupported constant {node.value!r}")
+        elif isinstance(node, ast.Name):
+            if node.id == "i" and node.id not in self.slot_by_name:
+                if scalar_mode:
+                    raise _Unsupported("index i in scalar statement")
+                out.append(["load_index"])
+            else:
+                out.append(["load", self._read_slot(node.id, scalar_mode)])
+        elif isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
+            self.compile_expr(node.left, out, scalar_mode)
+            self.compile_expr(node.right, out, scalar_mode)
+            out.append([_BINOPS[type(node.op)]])
+        elif isinstance(node, ast.UnaryOp):
+            self.compile_expr(node.operand, out, scalar_mode)
+            if isinstance(node.op, ast.USub):
+                out.append(["neg"])
+            elif isinstance(node.op, ast.Not):
+                out.append(["not"])
+            elif not isinstance(node.op, ast.UAdd):
+                raise _Unsupported(f"unsupported unary op {type(node.op)}")
+        elif isinstance(node, ast.BoolOp):
+            jump = "jif" if isinstance(node.op, ast.And) else "jit"
+            patches = []
+            for value in node.values[:-1]:
+                self.compile_expr(value, out, scalar_mode)
+                out.append(["dup"])
+                patch = [jump, None]
+                out.append(patch)
+                patches.append(patch)
+                out.append(["pop"])
+            self.compile_expr(node.values[-1], out, scalar_mode)
+            for patch in patches:
+                patch[1] = len(out)
+        elif isinstance(node, ast.Compare):
+            if any(type(op) not in _CMPOPS for op in node.ops):
+                raise _Unsupported("unsupported comparison")
+            t_prev = self._temp_slot()
+            t_next = self._temp_slot()
+            self.compile_expr(node.left, out, scalar_mode)
+            out.append(["store", t_prev, None])
+            fail_patches = []
+            for op, comparator in zip(node.ops, node.comparators):
+                self.compile_expr(comparator, out, scalar_mode)
+                out.append(["store", t_next, None])
+                out.append(["load", t_prev])
+                out.append(["load", t_next])
+                out.append(["cmp", _CMPOPS[type(op)]])
+                out.append(["dup"])
+                patch = ["jif", None]
+                out.append(patch)
+                fail_patches.append(patch)
+                out.append(["pop"])
+                out.append(["load", t_next])
+                out.append(["store", t_prev, None])
+            out.append(["const", "b", True])
+            done = ["jump", None]
+            out.append(done)
+            for patch in fail_patches:
+                patch[1] = len(out)
+            out.append(["pop"])
+            out.append(["const", "b", False])
+            done[1] = len(out)
+        elif isinstance(node, ast.IfExp):
+            self.compile_expr(node.test, out, scalar_mode)
+            else_patch = ["jif", None]
+            out.append(else_patch)
+            self.compile_expr(node.body, out, scalar_mode)
+            end_patch = ["jump", None]
+            out.append(end_patch)
+            else_patch[1] = len(out)
+            self.compile_expr(node.orelse, out, scalar_mode)
+            end_patch[1] = len(out)
+        elif isinstance(node, ast.Call):
+            self._compile_call(node, out, scalar_mode)
+        else:
+            raise _Unsupported(f"unsupported expression node {type(node).__name__}")
+
+    def _compile_call(self, node, out, scalar_mode):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise _Unsupported("unsupported call")
+        name = node.func.id
+        var = self.variables.get(name)
+        expected = None
+        if name in _MATH1 or name in ("int", "ceil", "floor"):
+            expected = 1
+        elif name == "clip":
+            expected = 3
+        elif name == "timestep":
+            expected = 2
+        elif name in ("rand", "randn"):
+            expected = 0
+        elif var is not None and _is_timedarray(var):
+            expected = var.values.ndim
+            if len(node.args) != expected:
+                raise _Unsupported("TimedArray called with wrong number of arguments")
+            for arg in node.args:
+                self.compile_expr(arg, out, scalar_mode)
+            out.append(["call_ta", self._timedarray_slot(name, var), expected])
+            return
+        if expected is None or len(node.args) != expected:
+            raise _Unsupported(f"unsupported function {name}")
+        for arg in node.args:
+            self.compile_expr(arg, out, scalar_mode)
+        out.append(["call", _FUNC_IDS[name], expected])
+
+    # -- statement compilation ---------------------------------------------
+    def compile_statements(self, statements, scalar_mode):
+        out = []
+        for stmt in statements:
+            code = str(stmt.expr)
+            try:
+                tree = ast.parse(code.strip(), mode="eval")
+            except SyntaxError as ex:
+                raise _Unsupported(f"unparseable expression {code!r}") from ex
+            self.compile_expr(tree.body, out, scalar_mode)
+            cond_name = self.conditional_write.get(stmt.var)
+            if cond_name is not None and scalar_mode:
+                raise _Unsupported("conditional write in scalar statement")
+            cond_slot = (
+                self._read_slot(cond_name, scalar_mode=False)
+                if cond_name is not None
+                else None
+            )
+            slot_id = self._write_slot(stmt.var, scalar_mode)
+            if stmt.op in (":=", "="):
+                out.append(["store", slot_id, cond_slot])
+            elif stmt.op in ("+=", "-=", "*=", "/=", "**=", "%="):
+                out.append(["store_op", slot_id, stmt.op[:-1], cond_slot])
+            else:
+                raise _Unsupported(f"unsupported statement op {stmt.op}")
+        return [tuple(instr) for instr in out]
+
+
+def _build_program(captured, variables, variable_indices, owner, device):
+    scalar_code = captured.scalar_code or {}
+    vector_code = captured.vector_code or {}
+    blocks = set(scalar_code) | set(vector_code)
+    if blocks - {None}:
+        raise _Unsupported(f"multiple code blocks {blocks} not supported")
+    generator = captured.generator
+    conditional_write = (
+        generator.get_conditional_write_vars() if generator is not None else {}
+    )
+    builder = _Builder(variables, variable_indices, conditional_write, owner, device)
+    scalar_prog = builder.compile_statements(scalar_code.get(None) or [], True)
+    vector_prog = builder.compile_statements(vector_code.get(None) or [], False)
+    slots = builder.finalize_slots()
+    return _BuiltProgram(scalar_prog, vector_prog, slots, dict(builder.slot_by_name))
+
+
+def _load_extension():
+    import importlib
+
+    try:
+        return importlib.import_module("brian2._rustrt")
+    except ImportError as ex:
+        raise ImportError(
+            "The Rust runtime target requires the compiled extension "
+            "'brian2._rustrt'. Build it with dev/build_rust_rt.sh "
+            "(see DECISIONS.md)."
+        ) from ex
+
+
+def _make_numpy_fallback(captured, owner, variables, variable_indices,
+                         template_name, name):
+    """Construct a numpy code object through the standard machinery."""
+    from brian2.codegen.runtime.numpy_rt.numpy_rt import NumpyCodeObject
+    from brian2.devices.device import get_device
+
+    generator = captured.generator
+    return get_device().code_object(
+        owner=owner,
+        name=name,
+        abstract_code=generator._abstract_code,
+        variables=variables,
+        template_name=template_name,
+        variable_indices=variable_indices,
+        codeobj_class=NumpyCodeObject,
+        template_kwds=dict(captured.template_kwds),
+        override_conditional_write=generator.override_conditional_write,
+        compiler_kwds={},
+    )
+
+
+class RustCodeObject(CodeObject):
+    """Execute an operation with the Rust bytecode VM (see module docstring)."""
+
+    generator_class = RustCodeGenerator
+    class_name = "rust"
+    templater = _RustTemplater()
+
+    @classmethod
+    def is_available(cls):
+        try:
+            import brian2._rustrt  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    @classmethod
+    def supports_template(cls, template_name):
+        return template_name in SUPPORTED_TEMPLATES
+
+    @classmethod
+    def supports_function(cls, value):
+        if _is_timedarray(value):
+            return True
+        return any(
+            value is DEFAULT_FUNCTIONS[name]
+            for name in SUPPORTED_FUNCTIONS
+            if name in DEFAULT_FUNCTIONS
+        )
+
+    def __new__(cls, owner, code, variables, variable_indices, template_name,
+                template_source, compiler_kwds, name="rust_code_object*"):
+        # `code` is a _CapturedCode produced by our template callable. Probe
+        # compilation here so unsupported operations fall back to numpy.
+        from brian2.devices.device import get_device
+
+        try:
+            built = _build_program(
+                code, variables, variable_indices, owner, get_device()
+            )
+        except _Unsupported:
+            return _make_numpy_fallback(
+                code, owner, variables, variable_indices, template_name, name
+            )
+        self = super().__new__(cls)
+        self._built = built
+        return self
+
+    def __init__(self, owner, code, variables, variable_indices, template_name,
+                 template_source, compiler_kwds, name="rust_code_object*"):
+        check_compiler_kwds(compiler_kwds, [], "rust")
+        from brian2.devices.device import get_device
+
+        self.device = get_device()
+        self.namespace = {}
+        CodeObject.__init__(
+            self, owner, code, variables, variable_indices, template_name,
+            template_source, compiler_kwds=compiler_kwds, name=name,
+        )
+        self._template_kwds = code.template_kwds
+        built = getattr(self, "_built", None)
+        if built is None:  # constructed without going through __new__ probe
+            built = _build_program(
+                code, variables, variable_indices, owner, self.device
+            )
+        self._built = built
+        ext = _load_extension()
+        device = self.device
+        self._program = ext.compile_program(
+            built.scalar_prog,
+            built.vector_prog,
+            built.slots,
+            device.rand_buffer,
+            device.rand_buffer_index,
+            device.randn_buffer,
+            device.randn_buffer_index,
+        )
+        self._scratches = {}
+        self._materialize = []
+        self._setup_materialize(built)
+
+    # -- helpers ------------------------------------------------------------
+    def _setup_materialize(self, built):
+        names = []
+        if self.template_name == "threshold":
+            names = ["_cond"]
+            n = self._domain_n()
+            self._scratches["_cond"] = np.zeros(n, dtype=bool)
+        elif self.template_name == "statemonitor":
+            recorded = self._template_kwds.get("_recorded_variables") or {}
+            names = [f"_to_record_{v}" for v in recorded]
+            if not names:
+                names = [v for v in self.variables if v.startswith("_to_record_")]
+            n = len(np.asarray(self.device.get_value(self.variables["_indices"])))
+            for name in names:
+                var = self.variables[name]
+                self._scratches[name] = np.empty(n, dtype=var.dtype)
+        elif self.template_name == "spikemonitor":
+            recorded = self._template_kwds.get("record_variables") or {}
+            names = [f"_to_record_{v}" for v in recorded]
+            if not names:
+                names = [v for v in self.variables if v.startswith("_to_record_")]
+            n = int(self._scalar_value("_source_N")) + 1
+            for name in names:
+                var = self.variables[name]
+                self._scratches[name] = np.empty(n, dtype=var.dtype)
+        for name in names:
+            slot_id = built.slot_by_name.get(name)
+            if slot_id is not None:
+                self._materialize.append((slot_id, self._scratches[name]))
+
+    def _scalar_value(self, varname):
+        var = self.variables[varname]
+        if isinstance(var, Constant):
+            return var.get_value()
+        return np.asarray(self.device.get_value(var))[0]
+
+    def _domain_n(self):
+        return int(self._scalar_value("N"))
+
+    def _eventspace(self):
+        var = self._template_kwds["eventspace_variable"]
+        return np.asarray(self.device.get_value(var))
+
+    def compile_block(self, block):
+        return None
+
+    def compile(self):
+        self.compiled_code = {b: None for b in ("before_run", "run", "after_run")}
+
+    # -- execution ------------------------------------------------------------
+    def run_block(self, block):
+        if block == "after_run":
+            if self.template_name == "threshold":
+                self._eventspace()[-1] = 0
+            return None
+        if block != "run":
+            return None
+        template = self.template_name
+        if template == "stateupdate":
+            self._program.execute(self._domain_n(), None, self._materialize)
+        elif template == "threshold":
+            self._run_threshold()
+        elif template == "reset":
+            events = self._eventspace()
+            self._program.execute(0, events[: int(events[-1])], self._materialize)
+        elif template == "statemonitor":
+            self._run_statemonitor()
+        elif template == "spikemonitor":
+            self._run_spikemonitor()
+        else:  # pragma: no cover - rerouted to fallback during creation
+            raise RuntimeError(f"Rust target does not implement {template}")
+        return None
+
+    def _run_threshold(self):
+        self._program.execute(self._domain_n(), None, self._materialize)
+        events = np.nonzero(self._scratches["_cond"])[0]
+        eventspace = self._eventspace()
+        eventspace[: len(events)] = events.astype(eventspace.dtype, copy=False)
+        eventspace[-1] = len(events)
+        if self._template_kwds.get("_uses_refractory"):
+            not_refractory = np.asarray(
+                self.device.get_value(self.variables["not_refractory"])
+            )
+            not_refractory[events] = False
+            lastspike = np.asarray(self.device.get_value(self.variables["lastspike"]))
+            lastspike[events] = self._scalar_value("t")
+
+    def _run_statemonitor(self):
+        owner = self.owner
+        t_var = self.variables["t"]
+        dyn_t = self.device.get_value(t_var, access_data=False)
+        owner.resize(len(dyn_t) + 1)
+        indices = np.asarray(self.device.get_value(self.variables["_indices"]))
+        self._program.execute(0, indices, self._materialize)
+        t_data = np.asarray(self.device.get_value(t_var))
+        t_data[-1] = self._scalar_value("_clock_t")
+        for name, scratch in self._scratches.items():
+            varname = name[len("_to_record_"):]
+            dyn = np.asarray(self.device.get_value(self.variables[varname]))
+            dyn[-1, :] = scratch
+
+    def _run_spikemonitor(self):
+        eventspace = self._eventspace()
+        n_events = int(eventspace[-1])
+        if n_events == 0:
+            return
+        events = eventspace[:n_events]
+        start = int(self._scalar_value("_source_start"))
+        stop = int(self._scalar_value("_source_stop"))
+        if start != 0 or stop != int(self._scalar_value("_source_N")):
+            events = events[(events >= start) & (events < stop)]
+            n_events = len(events)
+            if n_events == 0:
+                return
+        curlen = int(self._scalar_value("N"))
+        newlen = curlen + n_events
+        self.owner.resize(newlen)
+        np.asarray(self.device.get_value(self.variables["N"]))[0] = newlen
+        self._program.execute(0, events, self._materialize)
+        for name, scratch in self._scratches.items():
+            varname = name[len("_to_record_"):]
+            dyn = np.asarray(self.device.get_value(self.variables[varname]))
+            dyn[curlen:newlen] = scratch[:n_events]
+        count = np.asarray(self.device.get_value(self.variables["count"]))
+        count[events - start] += 1
+
+
+# Fallback target for operations this target cannot execute (see the hook in
+# ``brian2.codegen.codeobject.create_runner_codeobj``).
+from brian2.codegen.runtime.numpy_rt.numpy_rt import NumpyCodeObject
+
+RustCodeObject.fallback_codeobj_class = NumpyCodeObject
+
+# Register implementations for the supported standard functions so that the
+# usual availability check in `create_runner_codeobj` passes; the VM itself
+# only relies on the function names.
+for _fname in SUPPORTED_FUNCTIONS:
+    _fn = DEFAULT_FUNCTIONS.get(_fname)
+    if _fn is not None:
+        _fn.implementations.add_implementation(
+            RustCodeGenerator, code=_fn.pyfunc
+        )
+
+codegen_targets.add(RustCodeObject)

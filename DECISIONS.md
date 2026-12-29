@@ -1,0 +1,131 @@
+# Rust runtime target for Brian2 — design decisions
+
+This branch (`rust-vm-target`, off upstream `master`) adds a runtime code
+generation target named `"rust"`: a pre-compiled Rust bytecode-VM interpreter
+for Brian2 operations. Simulations with this target compile **no model code**
+— no Cython layer, no standalone project, no `cargo` build per model. The
+Rust extension is built once (maturin) when the environment is installed;
+after that, `net.run()` translates Brian2's already-scheduled statements to
+bytecode (milliseconds) and executes them in Rust.
+
+Decisions below were settled in a grilling session before implementation.
+Status: **milestone 1 (neurons-only tracer) complete and verified**;
+synapses are milestone 2 (currently handled by per-operation fallback).
+
+## Settled decisions
+
+1. **Goal**: kill both pains — per-model compile time *and* steady-state
+   runtime — improving one without materially sacrificing the other. The
+   radical form: a pre-compiled Rust engine that interprets the network
+   definition, so the Brian2 program itself is never compiled.
+2. **Base**: upstream `master` (`brian-team/brian2`), branch
+   `rust-vm-target`. The unmerged `cppyy` work (PR #1674 closed, #1769 open)
+   served as reference design only — it JIT-compiles generated C++ in memory
+   for runtime mode, which is the architectural template; Rust has no
+   Cling equivalent, hence the interpreter design instead of codegen.
+3. **Seam**: reuse Brian2's Python layer entirely (parsing, integrators,
+   scheduling, variable/synapse arrays). The Rust target is a new execution
+   backend behind the existing statement abstraction, like the `numpy`
+   target. Operation templates (~17) are implemented once in Rust/Python
+   glue, not generated per model.
+4. **Execution shape**: bytecode VM (not tree-walking, not Cranelift JIT).
+   Each statement's expression is translated once per `run()` into a flat
+   stack-machine program; a tight Rust loop executes it per element.
+   Expressions/headline functions become bytecode; templates are
+   hand-written pre-compiled Rust/Python. Cranelift was explicitly deferred
+   unless profiling indicts VM dispatch (see benchmark verdict below).
+5. **Loop ownership**: Python's `Network.run` timestep loop dispatches per
+   operation (v1). This keeps scheduling semantics identical, lets
+   Python-side operations (`run_regularly` abstract code, network
+   operations) interleave unchanged, and enables per-operation fallback.
+6. **Full parity via per-operation fallback**: any operation the VM cannot
+   execute (unsupported template, unsupported function such as `poisson()`,
+   user Python functions in equations) falls back to the numpy target for
+   that operation only. Correctness parity everywhere; Rust speed where the
+   VM reaches. Implemented with a small generic hook in
+   `create_runner_codeobj` (`fallback_codeobj_class` /
+   `supports_template` / `supports_function` attributes on the target
+   class), plus a compile-probe fallback inside the Rust code object.
+7. **Correctness bar**: bit-reproducible where possible.
+   - Deterministic models: **bit-identical to the Cython target compiled
+     with strict IEEE floating point** (no `-ffast-math`,
+     `-ffp-contract=off`). Verified for Euler, RK4, exponential-Euler.
+   - Against Brian2's *default* Cython build (`-O3 -ffast-math
+     -march=native`): spike trains identical in all tests so far, voltages
+     differ by ≤1 ULP sporadically (207/3000 recorded values in the tracer,
+     max 5.6e-17) because the baseline contracts `a*b+c` into FMAs and
+     reassociates. This is the same class of variance Brian2 already has
+     between its existing targets; replicating GCC's fast-math codegen
+     decisions is not robust, so the VM keeps strict IEEE semantics.
+   - Stochastic models: seeded runs are **bit-identical to strict Cython**
+     because the VM draws from the device's own `rand_buffer`/`randn_buffer`
+     with the same refill protocol and draw order. Caveat: if a *fallback*
+     (numpy) operation consumes randomness mid-run, the shared stream
+     position diverges from an all-Cython run (numpy draws directly).
+8. **Parallelism last**: v1 is single-threaded (bit-exactness requires
+   deterministic reduction/draw order). A parallel opt-in mode (rayon;
+   deterministic segmented reductions for summed variables) is a later
+   phase that trades bit-exactness for speed on multi-core machines.
+9. **Tracer scope (milestone 1)**: `NeuronGroup` operations only —
+   `stateupdate`, `threshold`, `reset`, `statemonitor`, `spikemonitor` —
+   with Euler gating, RK4/exponential-Euler supported by construction
+   (statements arrive integrator-expanded), core math + `rand`/`randn`,
+   and `TimedArray` (1-D and 2-D, including the Cython index formula
+   `(int)((t/epsilon + 0.5)/K)`). Subgroups (incl. offsets) work via the
+   `var[index_array[domain_value]]` access rule.
+10. **Synapses (milestone 2, next)**: homogeneous `Synapses` with
+    `on_pre`/`on_post`, summed/shared/constant-over-dt variables, synapse
+    state variables, `connect()` arrays, `SpikeGeneratorGroup`,
+    `RateMonitor`. Delays and electrical synapses deferred to phase 3
+    (not used in the motivating workloads; reachable via fallback).
+11. **Environment**: dedicated `.venv` (Python 3.14) in this project;
+    Brian2 installed editable; the Rust extension built separately with
+    maturin (`dev/build_rust_rt.sh` copies the `.so` into `brian2/`),
+    leaving Brian2's `pyproject` build untouched. Existing research envs
+    are not modified.
+
+## Benchmark verdict (milestone 1)
+
+`dev/bench_rust_target.py`, this machine (20 cores, single-threaded targets):
+
+|                     | Rust VM | Cython | numpy |
+|---------------------|--------:|-------:|------:|
+| Steady 200 ms seg. (N=10000) | 5.10 s | 0.11 s | 0.23 s |
+| Fresh process, small script  | 2.05 s | 3.78 s | 1.10 s |
+
+* **Compile-time goal achieved**: zero per-model compilation; fresh-process
+  end-to-end beats Cython (which pays ~2.7 s of compilation even for a
+  trivial model, ~10 s for typical ones in interactive use).
+* **Steady-state budget missed** on neuron-heavy models: the agreed
+  ≤1.5×-slower-than-Cython bound is not reachable with bytecode dispatch
+  (~45× slower here; ~10 ns/instruction is this design's floor after
+  removing per-call allocations and specializing slot access).
+  Synapse-heavy workloads are memory-bound (gather/scatter), where the VM
+  penalty should be far smaller — milestone 2 must measure this before any
+  speed claim on realistic networks.
+* The principled steady-state fix, if needed there, is the deferred
+  Cranelift JIT option (emit machine code in-process from the same
+  bytecode; still zero user-visible compilation step).
+
+## Build and run
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/pip install -e . pytest maturin   # CXX=g++ if your python's
+                                            # sysconfig points at a missing g++-N
+./dev/build_rust_rt.sh                      # builds brian2/_rustrt*.so
+.venv/bin/python -c "import brian2._rustrt" # smoke check
+```
+
+Usage is unchanged Brian2, with one pref:
+
+```python
+import brian2 as b2
+b2.prefs.codegen.target = "rust"
+# ... build network as usual; net.run(...) compiles nothing ...
+```
+
+Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
+(10 tests: bit-exactness vs strict Cython for deterministic, stochastic,
+RK4/exponential-Euler, TimedArray, subgroup cases; ULP agreement vs default
+Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`.

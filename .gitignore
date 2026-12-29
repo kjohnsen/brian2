@@ -52,3 +52,7 @@ output/
 
 # System files
 .DS_Store
+
+# Rust runtime target (local builds)
+.venv/
+rust/target/
