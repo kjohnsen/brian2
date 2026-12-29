@@ -1156,9 +1156,21 @@ fn compile_avx_maybe(
     }
     let obj = obj?;
     let stmts = decode_ir_program(obj)?;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        avx::compile_avx(&stmts, slots, temp_types, mat_dtypes, direct)
-    })) {
+    // Temp persistence holds registers across statements; on
+    // temp-heavy kernels that can tip allocation over the edge and
+    // decline the whole kernel. Retry once with legacy per-
+    // statement clearing so persistence never becomes a cliff.
+    let persist = std::env::var_os("BRIAN_RUST_NO_TEMPPERSIST").is_none();
+    let attempt = |persist: bool| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            avx::compile_avx(&stmts, slots, temp_types, mat_dtypes, direct, persist)
+        }))
+    };
+    let mut result = attempt(persist);
+    if persist && matches!(result, Ok(None)) {
+        result = attempt(false);
+    }
+    match result {
         Ok(Some(k)) => {
             if debug {
                 eprintln!("brian2-rustrt: AVX JIT compiled (lanes={})", k.lanes);

@@ -240,6 +240,9 @@ struct Emit<'a> {
     // at statement boundaries; regs are returned to the free list
     // on clear. writable() copies before any in-place mutation.
     cache: std::collections::HashMap<usize, usize>,
+    // Keep Temp-slot cache entries across statement boundaries
+    // within an iteration (kill switch BRIAN_RUST_NO_TEMPPERSIST=1).
+    temp_persist: bool,
 }
 
 impl<'a> Emit<'a> {
@@ -266,6 +269,38 @@ impl<'a> Emit<'a> {
         self.cache.clear();
         for r in regs {
             if !self.is_reserved(r) {
+                self.free.push(r);
+            }
+        }
+    }
+    // Statement-boundary cache policy. With temp persistence,
+    // Temp-slot entries survive across statements within one loop
+    // iteration (their values are iteration-local SSA temps;
+    // writable() protects them from in-place mutation), while
+    // Array-load entries are dropped (arrays may be stored to by
+    // later statements). Without it, everything clears (legacy).
+    fn cache_boundary(&mut self) {
+        if !self.temp_persist {
+            self.cache_clear();
+            return;
+        }
+        let retained: Vec<usize> = self
+            .cache
+            .iter()
+            .filter(|(&slot, _)| matches!(self.slots[slot], Slot::Temp))
+            .map(|(&_, &r)| r)
+            .collect();
+        let mut freed: Vec<usize> = Vec::new();
+        self.cache.retain(|&slot, r| {
+            if matches!(self.slots[slot], Slot::Temp) {
+                true
+            } else {
+                freed.push(*r);
+                false
+            }
+        });
+        for r in freed {
+            if !self.is_reserved(r) && !retained.contains(&r) {
                 self.free.push(r);
             }
         }
@@ -1002,6 +1037,11 @@ impl<'a> Emit<'a> {
                     }
                     cv(self.asm.set_label(&mut done))?;
                 }
+                if self.temp_persist {
+                    // Register-resident temp: later statements in
+                    // this iteration reload from here, not memory.
+                    self.cache.insert(slot, val.0);
+                }
                 Ok(())
             }
             Slot::Array { dtype, index_slot, .. } => {
@@ -1644,7 +1684,7 @@ impl<'a> Emit<'a> {
     }
 
     fn emit_stmt(&mut self, stmt: &IrStmt) -> ER {
-        self.cache_clear();
+        self.cache_boundary();
         match stmt {
             IrStmt::Assign { slot, value } => {
                 let v = self.eval(value)?;
@@ -1859,6 +1899,9 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
     cv(e.asm.jle(exit))?;
     cv(e.asm.set_label(&mut top))?;
     cv(e.asm.lea(rsi, r10 + r9))?;
+    // Cached values are per-iteration (array loads depend on rsi);
+    // temp persistence only spans statements within the iteration.
+    e.cache_clear();
     for stmt in stmts {
         e.emit_stmt(stmt)?;
     }
@@ -1904,6 +1947,7 @@ pub fn compile_avx(
     temp_types: &[Option<Ty>],
     mat_dtypes: &[Option<crate::DType>],
     direct: Option<DirectInfo>,
+    temp_persist: bool,
 ) -> Option<AvxKernel> {
     if direct.is_some() && cfg!(target_os = "windows") {
         // Direct emission needs mat_ptrs staged in rdx (SysV only);
@@ -1999,6 +2043,7 @@ pub fn compile_avx(
         const_regs,
         pinned_slot,
         cache: std::collections::HashMap::new(),
+        temp_persist,
     };
     if let Err(err) = compile_inner(&mut e, stmts) {
         if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
