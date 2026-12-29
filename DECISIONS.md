@@ -28,20 +28,17 @@ synapses are milestone 2 (currently handled by per-operation fallback).
    backend behind the existing statement abstraction, like the `numpy`
    target. Operation templates (~17) are implemented once in Rust/Python
    glue, not generated per model.
-4. **Execution shape**: bytecode VM (not tree-walking, not Cranelift JIT).
-   Each statement's expression is translated once per `run()` into a flat
-   stack-machine program. Two execution modes share the bytecode:
-   a scalar per-element interpreter (fallback, and always for the scalar
-   program), and a columnar whole-array mode — each instruction operates on
-   entire columns with kind-specialized loops that LLVM autovectorizes
-   (the extension is built with `-C target-cpu=native`), with array loads
-   fused directly into consuming binary ops/comparisons/calls where
-   possible. Columnar mode is ineligible when evaluating all branches
-   would change semantics (e.g. `rand()` under `and`/`or`/ternary
-   short-circuit evaluation); those programs use the scalar mode.
-   Expressions/functions become bytecode; templates are hand-written
-   pre-compiled Rust/Python. Cranelift was explicitly deferred unless
-   profiling indicts VM dispatch (see benchmark verdict below).
+4. **Execution shape** (superseded — see milestone sections below):
+   originally a bytecode VM with scalar + columnar whole-array modes and
+   Cranelift explicitly deferred. Profiling indicted VM dispatch, so the
+   shape is now: the same flat stack-machine bytecode translated
+   in-process to native code with Cranelift (primary engine), with the
+   scalar per-element VM as fallback for programs the JIT translator
+   rejects. The columnar whole-array engine was removed — maintaining
+   three engines taxed every feature, and the JIT(+optimizations)
+   matched or beat it wherever both applied. Expressions/functions
+   become bytecode; templates are hand-written pre-compiled
+   Rust/Python.
 5. **Loop ownership**: Python's `Network.run` timestep loop dispatches per
    operation (v1). This keeps scheduling semantics identical, lets
    Python-side operations (`run_regularly` abstract code, network
@@ -70,10 +67,13 @@ synapses are milestone 2 (currently handled by per-operation fallback).
      with the same refill protocol and draw order. Caveat: if a *fallback*
      (numpy) operation consumes randomness mid-run, the shared stream
      position diverges from an all-Cython run (numpy draws directly).
-8. **Parallelism last**: v1 is single-threaded (bit-exactness requires
-   deterministic reduction/draw order). A parallel opt-in mode (rayon;
-   deterministic segmented reductions for summed variables) is a later
-   phase that trades bit-exactness for speed on multi-core machines.
+8. **Parallelism last (and opt-in)**: bit-exactness requires
+   deterministic reduction/draw order, so default execution is
+   single-threaded. A lock-free spin/park pool parallelizes provably
+   chunk-safe programs (no random draws, no cross-element stores) over
+   range domains, bit-identically; it is available opt-in via
+   `BRIAN_RUST_PARALLEL=1` and stays off by default until single-core
+   performance and synapses are in shape (see parallel milestone below).
 9. **Tracer scope (milestone 1)**: `NeuronGroup` operations only —
    `stateupdate`, `threshold`, `reset`, `statemonitor`, `spikemonitor` —
    with Euler gating, RK4/exponential-Euler supported by construction
@@ -109,19 +109,17 @@ Rust vs 0.20 s numpy and 2.67 s Cython, of which ~2.6 s is compilation.)
   end-to-end beats Cython (which pays ~2.7 s of compilation even for a
   trivial model, ~10 s for typical ones in interactive use).
 * **Steady-state**: the original scalar bytecode VM measured 5.10 s on the
-  N=10000 row (~45× slower than Cython). The vectorised *columnar* execution
-  mode (whole-array passes with kind-specialized loops, source-slot load
-  fusion, temp-roundtrip fusion, `-C target-cpu=native`) brought this to
-  0.30 s: ~1.3–1.45× slower than numpy steady-state, ~2.7–2.9× slower than
-  Cython on neuron-heavy models, and faster than numpy end-to-end. The
-  original ≤1.5×-vs-Cython bound is still missed on neuron arithmetic;
-  synapse-heavy workloads are memory-bound (gather/scatter), where the
-  penalty should be far smaller — milestone 2 must measure this before any
-  speed claim on realistic networks.
-* Remaining steady-state gaps would need whole-expression fusion (single
-  pass per statement) or the deferred Cranelift JIT option (emit machine
-  code in-process from the same bytecode; still zero user-visible
-  compilation step).
+  N=10000 row (~45× slower than Cython). A vectorised *columnar* mode
+  brought this to 0.30 s, and the Cranelift JIT (next section) to
+  ~0.21 s single-threaded — at/below numpy steady-state (0.23 s) at both
+  benchmark sizes, still ~2× behind Cython (0.11 s) on neuron arithmetic
+  because the JIT loop is scalar (Cranelift 0.130 x86 has no usable
+  >128-bit vectors; GCC autovectorizes the Cython target to AVX width).
+  The original ≤1.5×-vs-Cython bound is still missed single-threaded on
+  neuron arithmetic; synapse-heavy workloads are memory-bound
+  (gather/scatter), where the penalty should be far smaller —
+  milestone 2 must measure this before any speed claim on realistic
+  networks.
 
 ## Milestone: in-process Cranelift JIT (branch `rust-vm-target`)
 
@@ -135,9 +133,9 @@ values to their scratch arrays per element, and `rand()`/`randn()` call
 back into a Rust draw helper that shares the device buffers (same refill
 protocol and draw order as the Cython target). Python supplies static
 temp-slot types and the domain kind (range / int32 / int64 array) baked
-into the compiled code; any unsupported construct (fused columnar ops,
-integer `pow`, type-merge mismatch, verifier errors) silently disables
-the JIT for that program and execution falls back to columnar/scalar VM.
+into the compiled code; any unsupported construct (integer `pow`,
+type-merge mismatch, codegen errors) silently disables the JIT for
+that program and execution falls back to the scalar VM.
 Float→int conversions use Cranelift's saturating conversions, matching
 Rust `as` semantics.
 
@@ -150,7 +148,7 @@ Results (`dev/bench_rust_target.py`, same models as above):
   because the JIT loop needs no temporary arrays.
 * Stochastic model (randn in stateupdate, short-circuit rand in
   threshold; previously scalar-VM bound): 0.62 s vs 1.97 s for the
-  columnar+VM fallback.
+  former columnar+VM fallback.
 * End-to-end fresh process: 0.17 s wall vs numpy 0.20 s, Cython 2.7 s.
 
 The JIT loop is scalar (Cranelift does not autovectorize), so on simple
@@ -158,8 +156,10 @@ neuron arithmetic it roughly ties numpy steady-state and remains ~2×
 behind Cython; its wins are zero compile time, better large-N scaling,
 and short-circuit/random-heavy code paths. Set
 `BRIAN_RUST_JIT_DEBUG=1` to log per-program JIT compilation outcomes.
-The columnar engine remains as fallback and for future synapse work,
-where gather/scatter may favour it.
+(The columnar whole-array engine has since been removed; synapses
+will use fused single-pass per-synapse JIT loops — sparse irregular
+updates with duplicate target indices are strictly worse under
+multi-pass whole-column execution.)
 
 ## Milestone: parallel JIT execution
 
@@ -175,23 +175,53 @@ counter — a mutex-based dispatch measured ~300 µs/op of wake-up
 serialization, rayon was similar, while the lock-free pool dispatches in
 microseconds and stays hot between timesteps. Random programs and
 event/index domains stay sequential, preserving draw order exactly.
-Python-side run glue also caches per-segment constants (eventspace,
-index arrays, group scalars) so they are not refetched every timestep.
+Workers acknowledge every generation even on unexpected panics (caught
+and re-raised as a Python error), so a fault cannot deadlock dispatch.
+Parallelism is **opt-in** (`BRIAN_RUST_PARALLEL=1`, off by default)
+while single-core performance and synapses are brought up.
 
-Results on this machine (10 physical cores; `-march=native` Cython):
+Results on this machine (10 physical cores; `-march=native` Cython;
+absolute times vary ±20% with CPU frequency scaling):
 
-* `dev/bench_rust_target.py`, N=100000/20 ms steady: rust **0.138 s** vs
-  numpy 0.207 s vs Cython 0.096 s — parallel JIT beats numpy and closes
-  most of the gap to Cython; at 32k–50k neurons (100 ms runs) rust runs
-  0.19 s vs numpy 0.30–0.42 s.
-* N=10000 steady is overhead-bound (per-timestep Python scheduling plus
-  per-operation dispatch is ~0.1 s of the 0.24 s total, shared in kind
-  with the other targets): rust 0.244 s vs numpy 0.226 s vs Cython
-  0.113 s. Per-core kernels remain scalar (Cranelift has no usable
-  >128-bit vectors), so small-network steady state still trails Cython;
-  parallelism is what overtakes it as N grows.
-* Parity: 11/11 tests bit-exact vs strict Cython, including the new
+* `dev/bench_rust_target.py`, N=100000/20 ms steady: rust parallel
+  **0.11 s** vs Cython 0.10 s vs numpy 0.21 s — parallel JIT reaches
+  Cython parity at large N; single-threaded rust is 0.17 s.
+* N=10000 steady (200 ms): rust 0.21 s vs numpy 0.23 s vs Cython
+  0.11 s. A per-operation breakdown (single-threaded) shows the
+  remaining gap is *not* a uniquely-rust fixed overhead: the tiny-model
+  (N=10) floor is now comparable across targets (rust 0.088 s, Cython
+  0.083 s, numpy 0.130 s for 200 ms) after moving threshold compaction
+  into Rust and caching per-segment constants in the Python glue.
+  Rust's remaining N=10000 costs are scalar kernels (~2× behind
+  Cython's AVX code) plus monitor Python glue (~0.06 s: per-step
+  resize/record calls in `_run_statemonitor`/`_run_spikemonitor`),
+  which a future Rust-owned timestep loop would absorb.
+* Parity: 13/13 tests bit-exact vs strict Cython, including the
   large-N parallel case (repeated runs stable).
+
+## Architecture cleanup: single-core first
+
+A review of the JIT milestone found the kernels running with Cranelift's
+default `opt_level = "none"` — completely unoptimized codegen. Fixed
+along with the verifier (now debug-only), slot-pointer hoisting out of
+the loop, and Rust-side threshold compaction (eventspace writes,
+`not_refractory`/`lastspike` updates; the Python `_cond`/`np.nonzero`
+path is gone). Correctness fixes landed with tests: Euclidean integer
+`%` matching the Cython generator's `((a%b)+b)%b` (we previously used
+truncating rem in all engines), float `ceil`/`floor` matching libm
+(we returned i64; the numpy target's int32 cast differs from Cython
+here and we follow Cython), RNG refill errors propagating out of JIT
+execution instead of silently yielding 0.0, `Py<PyAny>` owners stored
+for scalar-array/TimedArray slots and RNG buffers (raw pointers are
+no longer kept alive by accident), and TimedArray pointers re-extracted
+per execute so in-place value mutations between segments are honoured.
+The columnar engine (~1,200 lines) was deleted: two engines remain
+(Cranelift JIT primary, scalar VM fallback), and the Python
+`columnar=True` compile paths are dormant. Next architectural steps,
+in order: own contiguous timestep spans in Rust (`run_steps`, bringing
+monitor appends and clock/eventspace handling into Rust), then
+single-pass per-synapse JIT loops for milestone 2, then revisit
+explicit F64X2 SIMD and default-on parallelism.
 
 ## Build and run
 
@@ -212,6 +242,6 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(11 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
+(13 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
 RK4/exponential-Euler, TimedArray, subgroup cases; ULP agreement vs default
 Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`.

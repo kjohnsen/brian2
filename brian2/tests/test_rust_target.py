@@ -257,9 +257,10 @@ def test_unsupported_function_falls_back_per_operation():
 
 
 @requires_strict_cython
-def test_large_n_parallel_bit_exact():
+def test_large_n_parallel_bit_exact(monkeypatch):
     # N above the parallel-dispatch threshold: disjoint domain chunks run
     # on worker threads; results must stay bit-identical to Cython.
+    monkeypatch.setenv("BRIAN_RUST_PARALLEL", "1")
     def build(target_name, strict=False):
         with target(target_name, strict=strict):
             G = b2.NeuronGroup(
@@ -282,6 +283,77 @@ def test_large_n_parallel_bit_exact():
     assert np.array_equal(ri, ci)
     assert np.array_equal(rt, ct)
     assert np.array_equal(rv, cv)
+
+
+@requires_strict_cython
+def test_int_mod_and_ceil_floor_semantics():
+    # Integer % is Euclidean (((a%b)+b)%b) in the Cython generator, and
+    # ceil/floor return float (libm) there — not truncating rem / int.
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                4,
+                """
+                dv/dt = -v/(1000*ms) : 1
+                k : integer
+                m : integer
+                x : 1
+                y : 1
+                """,
+                threshold="False",
+                method="euler",
+            )
+            G.v = [-7.5, -1.2, 3.7, 0.0]
+            G.run_regularly("k = int(v) % 3", dt=1 * ms)
+            G.run_regularly("m = int(v) % -3", dt=1 * ms)
+            G.run_regularly("x = ceil(v) + floor(v)", dt=1 * ms)
+            G.run_regularly("y = ceil(1e20)", dt=1 * ms)
+            net = b2.Network(G)
+            net.run(3 * ms)
+            return (
+                np.asarray(G.k).copy(),
+                np.asarray(G.m).copy(),
+                np.asarray(G.x).copy(),
+                np.asarray(G.y).copy(),
+            )
+
+    rk, rm, rx, ry = build("rust")
+    ck, cm, cx, cy = build("cython", strict=True)
+    assert np.array_equal(rk, ck)
+    assert np.array_equal(rm, cm)
+    assert np.array_equal(rx, cx)
+    assert np.array_equal(ry, cy)
+    # int(-7.5) % 3 == 2 (Euclidean; truncating rem would give -1),
+    # ceil(1e20) stays 1e20 (no i64 saturation)
+    assert rk[0] == 2
+    assert rm[0] == -1
+    assert ry[0] == 1e20
+
+
+@requires_strict_cython
+def test_timedarray_mutation_between_segments():
+    # In-place mutation of a TimedArray's (contiguous float64) values
+    # between run segments must be visible to the next segment.
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            ta = b2.TimedArray(np.zeros(300), dt=ms)
+            G = b2.NeuronGroup(
+                5,
+                "dv/dt = ta(t)/(1*ms) : 1",
+                threshold="v>1e9",
+                method="euler",
+            )
+            S = b2.StateMonitor(G, "v", record=True)
+            net = b2.Network(G, S)
+            net.run(10 * ms)
+            ta.values[:] = 1.0
+            net.run(10 * ms)
+            return np.asarray(S.v)
+
+    rv = build("rust")
+    cv = build("cython", strict=True)
+    assert np.array_equal(rv, cv)
+    assert rv[-1, -1] > rv[-1, 10]  # second segment actually integrated ta==1
 
 
 def test_synapses_fall_back_and_still_match_numpy():

@@ -145,7 +145,11 @@ enum Instr {
 
 enum Slot {
     Const(Value),
-    ScalarArray { ptr: *mut u8, dtype: DType },
+    ScalarArray {
+        ptr: *mut u8,
+        dtype: DType,
+        py_obj: Py<PyAny>,
+    },
     Array {
         ptr: *mut u8,
         dtype: DType,
@@ -160,6 +164,7 @@ enum Slot {
         cols: usize, // 0 => 1-D
         epsilon: f64,
         k: f64,
+        py_obj: Py<PyAny>,
     },
 }
 
@@ -232,6 +237,12 @@ fn write_value(ptr: *mut u8, dtype: DType, idx: usize, val: Value) {
     }
 }
 
+/// Brian2/Cython integer modulo is Euclidean: `((a % b) + b) % b` with
+/// truncating `%` (cython_generator), unlike Rust's `wrapping_rem`.
+fn euclid_rem(a: i64, b: i64) -> i64 {
+    a.wrapping_rem(b).wrapping_add(b).wrapping_rem(b)
+}
+
 fn arith(op: Arith, a: Value, b: Value) -> Value {
     match op {
         Arith::Div => Value::F(a.to_f64() / b.to_f64()),
@@ -244,7 +255,7 @@ fn arith(op: Arith, a: Value, b: Value) -> Value {
             Value::F(a.to_f64().powf(b.to_f64()))
         }
         Arith::Mod => match (a, b) {
-            (Value::I(x), Value::I(y)) => Value::I(x.wrapping_rem(y)),
+            (Value::I(x), Value::I(y)) => Value::I(euclid_rem(x, y)),
             _ => {
                 let (x, y) = (a.to_f64(), b.to_f64());
                 // Python-style float modulo (sign of the divisor)
@@ -277,6 +288,8 @@ struct RandState {
     randn_ptr: *mut f64,
     randn_idx: *mut i32,
     size: usize,
+    // Keeps the four device buffers alive for the raw pointers above.
+    owners: Vec<Py<PyAny>>,
 }
 
 #[allow(dead_code)] // `module` is kept alive so the code stays mapped
@@ -291,7 +304,6 @@ struct Program {
     vector_prog: Vec<Instr>,
     // Columnar (whole-array) translation of the vector program, if the
     // program is eligible; otherwise execution uses the scalar vector_prog.
-    columnar_prog: Option<Vec<Instr>>,
     slots: Vec<Slot>,
     rand: RandState,
     // Static temp-slot types and domain kind from Python, plus the
@@ -465,15 +477,16 @@ fn decode_slots(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Slot>> {
                         "slot dtype {dtag} does not match array dtype"
                     )));
                 }
+                let py_obj = arr.unbind();
                 if kind == "scalar_array" {
-                    Slot::ScalarArray { ptr, dtype }
+                    Slot::ScalarArray { ptr, dtype, py_obj }
                 } else {
                     Slot::Array {
                         ptr,
                         dtype,
                         dynamic: t.get_item(3)?.extract()?,
                         index_slot: t.get_item(4)?.extract()?,
-                        py_obj: arr.unbind(),
+                        py_obj,
                     }
                 }
             }
@@ -494,6 +507,7 @@ fn decode_slots(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Slot>> {
                     cols: t.get_item(3)?.extract()?,
                     epsilon: dt / k as f64,
                     k: k as f64,
+                    py_obj: arr.unbind(),
                 }
             }
             other => {
@@ -511,7 +525,6 @@ fn decode_slots(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Slot>> {
 fn compile_program(
     scalar_prog: &Bound<'_, PyAny>,
     vector_prog: &Bound<'_, PyAny>,
-    columnar_prog: Option<&Bound<'_, PyAny>>,
     slots: &Bound<'_, PyAny>,
     temp_types: Option<&Bound<'_, PyAny>>,
     domain_spec: Option<String>,
@@ -532,10 +545,6 @@ fn compile_program(
     }
     let scalar_prog_v = decode_instrs(scalar_prog)?;
     let vector_prog_v = decode_instrs(vector_prog)?;
-    let columnar_prog_v = match columnar_prog {
-        Some(p) => Some(decode_instrs(p)?),
-        None => None,
-    };
     let slots_v = decode_slots(slots)?;
     let nslots = slots_v.len();
     // Static temp types and domain spec for the JIT; any inconsistency
@@ -623,7 +632,6 @@ fn compile_program(
     Ok(Program {
         scalar_prog: scalar_prog_v,
         vector_prog: vector_prog_v,
-        columnar_prog: columnar_prog_v,
         slots: slots_v,
         rand: RandState {
             rand_ptr: rand_ptr as *mut f64,
@@ -631,6 +639,12 @@ fn compile_program(
             randn_ptr: randn_ptr as *mut f64,
             randn_idx: randn_idx as *mut i32,
             size,
+            owners: vec![
+                rand_buffer.clone().unbind(),
+                rand_buffer_index.clone().unbind(),
+                randn_buffer.clone().unbind(),
+                randn_buffer_index.clone().unbind(),
+            ],
         },
         temp_types: temp_types_v,
         domain_spec: spec_v,
@@ -835,7 +849,33 @@ pub extern "C" fn brian_rand_draw(state: *mut RandState, rand: i64) -> f64 {
             return val;
         }
     }
-    Python::attach(|py| draw_from(py, st, rand != 0).unwrap_or(0.0))
+    Python::attach(|py| match draw_from(py, st, rand != 0) {
+        Ok(v) => v,
+        Err(_) => {
+            // JIT code cannot receive a Python error; record it and let
+            // `execute` raise after the JIT call returns.
+            DRAW_ERROR.with(|e| e.set(true));
+            0.0
+        }
+    })
+}
+
+thread_local! {
+    static DRAW_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn take_draw_error() -> bool {
+    DRAW_ERROR.with(|e| e.replace(false))
+}
+
+fn draw_error_check() -> PyResult<()> {
+    if take_draw_error() {
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "RNG buffer refill failed during JIT execution",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl Program {
@@ -941,8 +981,8 @@ impl Program {
                 Value::F(if a < lo { lo } else if a > hi { hi } else { a })
             }
             16 => Value::I(args[0].to_i64()),
-            17 => Value::I(f(0).ceil() as i64),
-            18 => Value::I(f(0).floor() as i64),
+            17 => Value::F(f(0).ceil()),
+            18 => Value::F(f(0).floor()),
             19 => {
                 let (t, dt) = (args[0].to_f64(), args[1].to_f64());
                 Value::I(((t + 1e-3 * dt) / dt) as i64)
@@ -1050,7 +1090,7 @@ impl Program {
                     } else {
                         Value::F(0.0)
                     };
-                    let v = self.call_timedarray(slot, &[a0, a1][..argc]);
+                    let v = self.call_timedarray(state, slot, &[a0, a1][..argc]);
                     state.sp -= argc;
                     state.push(v);
                 }
@@ -1065,7 +1105,7 @@ impl Program {
                 | Instr::NotSlot { .. }
                 | Instr::Call1Slot { .. } => {
                     return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                        "columnar instruction in scalar program",
+                        "fused instruction in scalar program",
                     ))
                 }
             }
@@ -1074,15 +1114,21 @@ impl Program {
         Ok(())
     }
 
-    fn call_timedarray(&self, slot_id: usize, args: &[Value]) -> Value {
+    fn call_timedarray(&self, state: &ExecState, slot_id: usize, args: &[Value]) -> Value {
         let (ptr, rows, cols, epsilon, k) = match &self.slots[slot_id] {
             Slot::TimedArray {
-                ptr,
                 rows,
                 cols,
                 epsilon,
                 k,
-            } => (*ptr, *rows, *cols, *epsilon, *k),
+                ..
+            } => (
+                state.cur_ptrs[slot_id] as *const f64,
+                *rows,
+                *cols,
+                *epsilon,
+                *k,
+            ),
             _ => return Value::F(f64::NAN),
         };
         let i = if cols == 0 { None } else { Some(args[1].to_i64()) };
@@ -1090,1185 +1136,86 @@ impl Program {
     }
 }
 
-/// A whole-array column in columnar execution. `Const` is a broadcast scalar.
-#[derive(Clone)]
-enum Col {
-    F(Vec<f64>),
-    I(Vec<i64>),
-    B(Vec<u8>),
-    Const(Value),
+/// Threshold compaction inputs: after the vector program materializes
+/// the `_cond` scratch, Rust writes spike indices into the eventspace
+/// (with the count in its last slot) and, for refractory groups, clears
+/// `not_refractory` and stamps `lastspike`. This keeps the per-timestep
+/// `np.nonzero` + fancy-indexing round trip out of Python.
+struct CompactInfo {
+    cond_ptr: *mut u8,
+    cond_dtype: DType,
+    cond_len: usize,
+    ev_ptr: *mut u8,
+    ev_dtype: DType,
+    ev_len: usize,
+    not_refr: Option<(*mut u8, DType)>,
+    lastspike: Option<*mut f64>,
+    t: f64,
 }
 
-fn col_value(col: &Col, i: usize) -> Value {
-    match col {
-        Col::F(v) => Value::F(v[i]),
-        Col::I(v) => Value::I(v[i]),
-        Col::B(v) => Value::B(v[i] != 0),
-        Col::Const(v) => *v,
-    }
-}
-
-fn col_f64(col: &Col, i: usize) -> f64 {
-    match col {
-        Col::F(v) => v[i],
-        Col::I(v) => v[i] as f64,
-        Col::B(v) => (v[i] != 0) as u8 as f64,
-        Col::Const(v) => v.to_f64(),
-    }
-}
-
-fn col_i64(col: &Col, i: usize) -> i64 {
-    match col {
-        Col::F(v) => v[i] as i64,
-        Col::I(v) => v[i],
-        Col::B(v) => (v[i] != 0) as i64,
-        Col::Const(v) => v.to_i64(),
-    }
-}
-
-fn col_bool(col: &Col, i: usize) -> bool {
-    match col {
-        Col::F(v) => v[i] != 0.0,
-        Col::I(v) => v[i] != 0,
-        Col::B(v) => v[i] != 0,
-        Col::Const(v) => v.to_bool(),
-    }
-}
-
-fn is_int_kind(col: &Col) -> bool {
-    matches!(col, Col::I(_) | Col::Const(Value::I(_)))
-}
-
-fn is_float_kind(col: &Col) -> bool {
-    matches!(col, Col::F(_) | Col::Const(Value::F(_)))
-}
-
-struct ColState {
-    temps: Vec<Col>,
-    stack: Vec<Col>,
-    free_f: Vec<Vec<f64>>,
-    free_i: Vec<Vec<i64>>,
-    free_b: Vec<Vec<u8>>,
-    domain_len: usize,
-}
-
-impl ColState {
-    fn take_f(&mut self) -> Vec<f64> {
-        match self.free_f.pop() {
-            Some(mut v) => {
-                v.resize(self.domain_len, 0.0);
-                v
-            }
-            None => vec![0.0; self.domain_len],
+fn compact_threshold(c: &CompactInfo) {
+    let mut count = 0usize;
+    for i in 0..c.cond_len {
+        if read_value(c.cond_ptr, c.cond_dtype, i).to_bool() {
+            write_value(c.ev_ptr, c.ev_dtype, count, Value::I(i as i64));
+            count += 1;
         }
     }
-    fn take_i(&mut self) -> Vec<i64> {
-        match self.free_i.pop() {
-            Some(mut v) => {
-                v.resize(self.domain_len, 0);
-                v
-            }
-            None => vec![0; self.domain_len],
-        }
-    }
-    fn take_b(&mut self) -> Vec<u8> {
-        match self.free_b.pop() {
-            Some(mut v) => {
-                v.resize(self.domain_len, 0);
-                v
-            }
-            None => vec![0; self.domain_len],
-        }
-    }
-    fn recycle(&mut self, col: Col) {
-        match col {
-            Col::F(v) => self.free_f.push(v),
-            Col::I(v) => self.free_i.push(v),
-            Col::B(v) => self.free_b.push(v),
-            Col::Const(_) => {}
-        }
-    }
-    fn push(&mut self, col: Col) {
-        self.stack.push(col);
-    }
-    fn pop(&mut self) -> Col {
-        self.stack.pop().expect("columnar stack underflow")
-    }
-}
-
-impl Program {
-    fn load_col(
-        &self,
-        slot_id: usize,
-        state: &ExecState,
-        cs: &mut ColState,
-    ) -> PyResult<Col> {
-        let len = cs.domain_len;
-        match state.cur_kind[slot_id] {
-            0 => Ok(Col::Const(state.const_vals[slot_id])),
-            1 => Ok(Col::Const(read_value(
-                state.cur_ptrs[slot_id],
-                state.cur_dtype[slot_id],
-                0,
-            ))),
-            3 => Ok(cs.temps[slot_id].clone()),
-            2 => {
-                let ptr = state.cur_ptrs[slot_id];
-                let dtype = state.cur_dtype[slot_id];
-                let contiguous = state.domain_is_range && state.cur_index[slot_id] < 0;
-                Ok(match dtype {
-                    DType::F64 => {
-                        let mut out = cs.take_f();
-                        if contiguous {
-                            let src = unsafe { std::slice::from_raw_parts(ptr as *const f64, len) };
-                            out.copy_from_slice(src);
-                        } else {
-                            for pos in 0..len {
-                                out[pos] = unsafe {
-                                    *(ptr as *const f64).add(self.eff_at(slot_id, state, pos))
-                                };
-                            }
-                        }
-                        Col::F(out)
-                    }
-                    DType::F32 => {
-                        let mut out = cs.take_f();
-                        for pos in 0..len {
-                            let idx = if contiguous {
-                                pos
-                            } else {
-                                self.eff_at(slot_id, state, pos)
-                            };
-                            out[pos] = unsafe { *(ptr as *const f32).add(idx) as f64 };
-                        }
-                        Col::F(out)
-                    }
-                    DType::Bool => {
-                        let mut out = cs.take_b();
-                        if contiguous {
-                            let src = unsafe { std::slice::from_raw_parts(ptr, len) };
-                            out.copy_from_slice(src);
-                        } else {
-                            for pos in 0..len {
-                                out[pos] = unsafe {
-                                    *ptr.add(self.eff_at(slot_id, state, pos))
-                                };
-                            }
-                        }
-                        Col::B(out)
-                    }
-                    _ => {
-                        let mut out = cs.take_i();
-                        for pos in 0..len {
-                            let idx = if contiguous {
-                                pos
-                            } else {
-                                self.eff_at(slot_id, state, pos)
-                            };
-                            out[pos] = read_value(ptr, dtype, idx).to_i64();
-                        }
-                        Col::I(out)
-                    }
-                })
-            }
-            _ => Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "cannot load column from this slot",
-            )),
-        }
-    }
-
-    fn store_col(
-        &self,
-        slot_id: usize,
-        col: Col,
-        cond: Option<usize>,
-        state: &ExecState,
-        cs: &mut ColState,
-    ) -> PyResult<()> {
-        let len = cs.domain_len;
-        let cond_col = match cond {
-            Some(cond_slot) => Some(self.load_col(cond_slot, state, cs)?),
-            None => None,
-        };
-        match state.cur_kind[slot_id] {
-            3 => {
-                for (mslot, mptr, mdtype) in &state.materialize {
-                    if *mslot == slot_id {
-                        for pos in 0..len {
-                            write_value(*mptr, *mdtype, pos, col_value(&col, pos));
-                        }
-                    }
-                }
-                cs.temps[slot_id] = col;
-            }
-            1 => {
-                if len > 0 {
-                    write_value(
-                        state.cur_ptrs[slot_id],
-                        state.cur_dtype[slot_id],
-                        0,
-                        col_value(&col, 0),
-                    );
-                }
-                cs.recycle(col);
-            }
-            2 => {
-                let ptr = state.cur_ptrs[slot_id];
-                let dtype = state.cur_dtype[slot_id];
-                let contiguous = state.domain_is_range && state.cur_index[slot_id] < 0;
-                let cond_ok = |pos: usize| match &cond_col {
-                    Some(c) => col_bool(c, pos),
-                    None => true,
-                };
-                if cond_col.is_none() && contiguous {
-                    match (&col, dtype) {
-                        (Col::F(v), DType::F64) => {
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(ptr as *mut f64, len)
-                            };
-                            dst.copy_from_slice(v);
-                        }
-                        (Col::I(v), DType::I64) => {
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(ptr as *mut i64, len)
-                            };
-                            dst.copy_from_slice(v);
-                        }
-                        (Col::B(v), DType::Bool) => {
-                            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-                            dst.copy_from_slice(v);
-                        }
-                        _ => {
-                            for pos in 0..len {
-                                write_value(ptr, dtype, pos, col_value(&col, pos));
-                            }
-                        }
-                    }
-                } else {
-                    for pos in 0..len {
-                        if cond_ok(pos) {
-                            let idx = self.eff_at(slot_id, state, pos);
-                            write_value(ptr, dtype, idx, col_value(&col, pos));
-                        }
-                    }
-                }
-                cs.recycle(col);
-            }
-            _ => cs.recycle(col),
-        }
-        Ok(())
-    }
-
-    fn fill_random(
-        &self,
-        py: Python<'_>,
-        rand: bool,
-        out: &mut [f64],
-    ) -> PyResult<()> {
-        let (ptr, idx_ptr) = if rand {
-            (self.rand.rand_ptr, self.rand.rand_idx)
-        } else {
-            (self.rand.randn_ptr, self.rand.randn_idx)
-        };
-        let mut done = 0usize;
-        while done < out.len() {
+    write_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1, Value::I(count as i64));
+    if let (Some((nrp, nrdtype)), Some(lsp)) = (c.not_refr, c.lastspike) {
+        for j in 0..count {
+            let idx = read_value(c.ev_ptr, c.ev_dtype, j).to_i64() as usize;
+            write_value(nrp, nrdtype, idx, Value::B(false));
             unsafe {
-                let mut idx = *idx_ptr as usize;
-                if idx == 0 {
-                    self.refill(py, rand)?;
-                }
-                let chunk = std::cmp::min(self.rand.size - idx, out.len() - done);
-                std::ptr::copy_nonoverlapping(
-                    ptr.add(idx),
-                    out.as_mut_ptr().add(done),
-                    chunk,
-                );
-                idx += chunk;
-                if idx == self.rand.size {
-                    idx = 0;
-                }
-                *idx_ptr = idx as i32;
-                done += chunk;
+                *lsp.add(idx) = c.t;
             }
         }
-        Ok(())
-    }
-}
-
-// Kind-specialized column loops. Matching on operand kinds once, outside
-// the loop, lets LLVM autovectorize the plain slice loops; the generic
-// `col_value` fallback handles mixed-type combinations.
-fn binop_f(op: Arith, a: &[f64], b: &[f64], out: &mut [f64]) {
-    match op {
-        Arith::Add => { for i in 0..out.len() { out[i] = a[i] + b[i]; } }
-        Arith::Sub => { for i in 0..out.len() { out[i] = a[i] - b[i]; } }
-        Arith::Mul => { for i in 0..out.len() { out[i] = a[i] * b[i]; } }
-        Arith::Div => { for i in 0..out.len() { out[i] = a[i] / b[i]; } }
-        Arith::Pow => { for i in 0..out.len() { out[i] = a[i].powf(b[i]); } }
-        Arith::Mod => { for i in 0..out.len() { out[i] = a[i] - b[i] * (a[i] / b[i]).floor(); } }
-    }
-}
-
-fn binop_f_const(op: Arith, a: &[f64], c: f64, out: &mut [f64], a_is_slice: bool) {
-    match op {
-        Arith::Add => { for i in 0..out.len() { out[i] = a[i] + c; } }
-        Arith::Sub => {
-            if a_is_slice { for i in 0..out.len() { out[i] = a[i] - c; } }
-            else { for i in 0..out.len() { out[i] = c - a[i]; } }
-        }
-        Arith::Mul => { for i in 0..out.len() { out[i] = a[i] * c; } }
-        Arith::Div => {
-            if a_is_slice { for i in 0..out.len() { out[i] = a[i] / c; } }
-            else { for i in 0..out.len() { out[i] = c / a[i]; } }
-        }
-        Arith::Pow => {
-            if a_is_slice { for i in 0..out.len() { out[i] = a[i].powf(c); } }
-            else { for i in 0..out.len() { out[i] = c.powf(a[i]); } }
-        }
-        Arith::Mod => {
-            if a_is_slice { for i in 0..out.len() { let x = a[i]; out[i] = x - c * (x / c).floor(); } }
-            else { for i in 0..out.len() { let x = a[i]; out[i] = c - x * (c / x).floor(); } }
-        }
-    }
-}
-
-fn binop_i(op: Arith, a: &[i64], b: &[i64], out: &mut [i64]) {
-    match op {
-        Arith::Add => { for i in 0..out.len() { out[i] = a[i].wrapping_add(b[i]); } }
-        Arith::Sub => { for i in 0..out.len() { out[i] = a[i].wrapping_sub(b[i]); } }
-        Arith::Mul => { for i in 0..out.len() { out[i] = a[i].wrapping_mul(b[i]); } }
-        Arith::Mod => { for i in 0..out.len() { out[i] = a[i].wrapping_rem(b[i]); } }
-        _ => unreachable!(),
-    }
-}
-
-fn binop_i_const(op: Arith, a: &[i64], c: i64, out: &mut [i64], a_is_slice: bool) {
-    match op {
-        Arith::Add => { for i in 0..out.len() { out[i] = a[i].wrapping_add(c); } }
-        Arith::Sub => {
-            if a_is_slice { for i in 0..out.len() { out[i] = a[i].wrapping_sub(c); } }
-            else { for i in 0..out.len() { out[i] = c.wrapping_sub(a[i]); } }
-        }
-        Arith::Mul => { for i in 0..out.len() { out[i] = a[i].wrapping_mul(c); } }
-        Arith::Mod => {
-            if a_is_slice { for i in 0..out.len() { out[i] = a[i].wrapping_rem(c); } }
-            else { for i in 0..out.len() { out[i] = c.wrapping_rem(a[i]); } }
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn cmp_f(op: Cmp, a: &[f64], b: &[f64], out: &mut [u8]) {
-    match op {
-        Cmp::Lt => { for i in 0..out.len() { out[i] = (a[i] < b[i]) as u8; } }
-        Cmp::Le => { for i in 0..out.len() { out[i] = (a[i] <= b[i]) as u8; } }
-        Cmp::Gt => { for i in 0..out.len() { out[i] = (a[i] > b[i]) as u8; } }
-        Cmp::Ge => { for i in 0..out.len() { out[i] = (a[i] >= b[i]) as u8; } }
-        Cmp::Eq => { for i in 0..out.len() { out[i] = (a[i] == b[i]) as u8; } }
-        Cmp::Ne => { for i in 0..out.len() { out[i] = (a[i] != b[i]) as u8; } }
-    }
-}
-
-fn cmp_f_const(op: Cmp, a: &[f64], c: f64, out: &mut [u8], a_is_slice: bool) {
-    macro_rules! m {
-        ($f:expr) => {
-            if a_is_slice {
-                for i in 0..out.len() { out[i] = ($f(a[i], c)) as u8; }
-            } else {
-                for i in 0..out.len() { out[i] = ($f(c, a[i])) as u8; }
-            }
-        };
-    }
-    match op {
-        Cmp::Lt => m!(|x: f64, y: f64| x < y),
-        Cmp::Le => m!(|x: f64, y: f64| x <= y),
-        Cmp::Gt => m!(|x: f64, y: f64| x > y),
-        Cmp::Ge => m!(|x: f64, y: f64| x >= y),
-        Cmp::Eq => m!(|x: f64, y: f64| x == y),
-        Cmp::Ne => m!(|x: f64, y: f64| x != y),
-    }
-}
-
-fn cmp_i(op: Cmp, a: &[i64], b: &[i64], out: &mut [u8]) {
-    match op {
-        Cmp::Lt => { for i in 0..out.len() { out[i] = (a[i] < b[i]) as u8; } }
-        Cmp::Le => { for i in 0..out.len() { out[i] = (a[i] <= b[i]) as u8; } }
-        Cmp::Gt => { for i in 0..out.len() { out[i] = (a[i] > b[i]) as u8; } }
-        Cmp::Ge => { for i in 0..out.len() { out[i] = (a[i] >= b[i]) as u8; } }
-        Cmp::Eq => { for i in 0..out.len() { out[i] = (a[i] == b[i]) as u8; } }
-        Cmp::Ne => { for i in 0..out.len() { out[i] = (a[i] != b[i]) as u8; } }
-    }
-}
-
-fn cmp_i_const(op: Cmp, a: &[i64], c: i64, out: &mut [u8], a_is_slice: bool) {
-    macro_rules! m {
-        ($f:expr) => {
-            if a_is_slice {
-                for i in 0..out.len() { out[i] = ($f(a[i], c)) as u8; }
-            } else {
-                for i in 0..out.len() { out[i] = ($f(c, a[i])) as u8; }
-            }
-        };
-    }
-    match op {
-        Cmp::Lt => m!(|x: i64, y: i64| x < y),
-        Cmp::Le => m!(|x: i64, y: i64| x <= y),
-        Cmp::Gt => m!(|x: i64, y: i64| x > y),
-        Cmp::Ge => m!(|x: i64, y: i64| x >= y),
-        Cmp::Eq => m!(|x: i64, y: i64| x == y),
-        Cmp::Ne => m!(|x: i64, y: i64| x != y),
-    }
-}
-
-fn map_f<F: Fn(f64) -> f64>(v: &mut [f64], f: F) {
-    for x in v.iter_mut() {
-        *x = f(*x);
-    }
-}
-
-impl Program {
-    fn binop_cols(&self, op: Arith, a: Col, b: Col, cs: &mut ColState) -> Col {
-        let len = cs.domain_len;
-        // Mirrors the scalar VM's typing: integer result only for integer
-        // arithmetic (Add/Sub/Mul/Pow/Mod on int-kind operands); Div and
-        // anything involving floats is float.
-        let int_result = op != Arith::Div && is_int_kind(&a) && is_int_kind(&b);
-        // Constant folding (both operands broadcast scalars).
-        if let (Col::Const(x), Col::Const(y)) = (&a, &b) {
-            let v = arith(op, *x, *y);
-            let result = if int_result {
-                Col::Const(Value::I(v.to_i64()))
-            } else {
-                Col::Const(Value::F(v.to_f64()))
-            };
-            cs.recycle(a);
-            cs.recycle(b);
-            return result;
-        }
-        let result = if int_result {
-            let mut out = cs.take_i();
-            match (&a, &b) {
-                (Col::I(x), Col::I(y)) if op != Arith::Pow => {
-                    binop_i(op, x, y, &mut out)
-                }
-                (Col::I(x), Col::Const(Value::I(c))) if op != Arith::Pow => {
-                    binop_i_const(op, x, *c, &mut out, true)
-                }
-                (Col::Const(Value::I(c)), Col::I(y)) if op != Arith::Pow => {
-                    binop_i_const(op, y, *c, &mut out, false)
-                }
-                _ => {
-                    for i in 0..len {
-                        out[i] = arith(op, col_value(&a, i), col_value(&b, i)).to_i64();
-                    }
-                }
-            }
-            Col::I(out)
-        } else {
-            let mut out = cs.take_f();
-            match (&a, &b) {
-                (Col::F(x), Col::F(y)) => binop_f(op, x, y, &mut out),
-                (Col::F(x), Col::Const(c)) => binop_f_const(op, x, c.to_f64(), &mut out, true),
-                (Col::Const(c), Col::F(y)) => binop_f_const(op, y, c.to_f64(), &mut out, false),
-                _ => {
-                    for i in 0..len {
-                        out[i] = arith(op, col_value(&a, i), col_value(&b, i)).to_f64();
-                    }
-                }
-            }
-            Col::F(out)
-        };
-        cs.recycle(a);
-        cs.recycle(b);
-        result
-    }
-
-    fn cmp_cols(&self, op: Cmp, a: Col, b: Col, cs: &mut ColState) -> Col {
-        let len = cs.domain_len;
-        let mut out = cs.take_b();
-        if let (Col::Const(x), Col::Const(y)) = (&a, &b) {
-            let v = compare(op, *x, *y).to_bool() as u8;
-            for i in 0..len {
-                out[i] = v;
-            }
-        } else if is_int_kind(&a) && is_int_kind(&b) {
-            match (&a, &b) {
-                (Col::I(x), Col::I(y)) => cmp_i(op, x, y, &mut out),
-                (Col::I(x), Col::Const(Value::I(c))) => cmp_i_const(op, x, *c, &mut out, true),
-                (Col::Const(Value::I(c)), Col::I(y)) => cmp_i_const(op, y, *c, &mut out, false),
-                _ => {
-                    for i in 0..len {
-                        out[i] = compare(op, col_value(&a, i), col_value(&b, i))
-                            .to_bool() as u8;
-                    }
-                }
-            }
-        } else {
-            match (&a, &b) {
-                (Col::F(x), Col::F(y)) => cmp_f(op, x, y, &mut out),
-                (Col::F(x), Col::Const(c)) => cmp_f_const(op, x, c.to_f64(), &mut out, true),
-                (Col::Const(c), Col::F(y)) => cmp_f_const(op, y, c.to_f64(), &mut out, false),
-                _ => {
-                    for i in 0..len {
-                        out[i] = compare(op, col_value(&a, i), col_value(&b, i))
-                            .to_bool() as u8;
-                    }
-                }
-            }
-        }
-        cs.recycle(a);
-        cs.recycle(b);
-        Col::B(out)
-    }
-
-    fn call_cols(
-        &self,
-        py: Python<'_>,
-        func: u8,
-        args: Vec<Col>,
-        cs: &mut ColState,
-    ) -> PyResult<Col> {
-        let len = cs.domain_len;
-        match func {
-            20 | 21 => {
-                let mut out = cs.take_f();
-                self.fill_random(py, func == 20, &mut out)?;
-                Ok(Col::F(out))
-            }
-            0..=14 => {
-                let arg = args.into_iter().next().unwrap();
-                let result = match arg {
-                    Col::F(mut v) => {
-                        // Match on the function once, outside the loop, so
-                        // the loop is a plain monomorphized map.
-                        match func {
-                            0 => map_f(&mut v, f64::exp),
-                            1 => map_f(&mut v, f64::ln),
-                            2 => map_f(&mut v, f64::log10),
-                            3 => map_f(&mut v, f64::sqrt),
-                            4 => map_f(&mut v, f64::sin),
-                            5 => map_f(&mut v, f64::cos),
-                            6 => map_f(&mut v, f64::tan),
-                            7 => map_f(&mut v, f64::sinh),
-                            8 => map_f(&mut v, f64::cosh),
-                            9 => map_f(&mut v, f64::tanh),
-                            10 => map_f(&mut v, f64::asin),
-                            11 => map_f(&mut v, f64::acos),
-                            12 => map_f(&mut v, f64::atan),
-                            13 => map_f(&mut v, f64::abs),
-                            _ => map_f(&mut v, |x| math1(14, x)),
-                        }
-                        Col::F(v)
-                    }
-                    Col::I(v) => {
-                        let mut out = cs.take_f();
-                        for (i, x) in v.iter().enumerate() {
-                            out[i] = math1(func, *x as f64);
-                        }
-                        cs.recycle(Col::I(v));
-                        Col::F(out)
-                    }
-                    Col::B(v) => {
-                        let mut out = cs.take_f();
-                        for (i, x) in v.iter().enumerate() {
-                            out[i] = math1(func, (*x != 0) as u8 as f64);
-                        }
-                        cs.recycle(Col::B(v));
-                        Col::F(out)
-                    }
-                    Col::Const(v) => Col::Const(Value::F(math1(func, v.to_f64()))),
-                };
-                Ok(result)
-            }
-            15 => {
-                let (a, lo, hi) = (
-                    args[0].clone(),
-                    args[1].clone(),
-                    args[2].clone(),
-                );
-                let mut out = cs.take_f();
-                for i in 0..len {
-                    let x = col_f64(&a, i);
-                    let lo_i = col_f64(&lo, i);
-                    let hi_i = col_f64(&hi, i);
-                    out[i] = if x < lo_i {
-                        lo_i
-                    } else if x > hi_i {
-                        hi_i
-                    } else {
-                        x
-                    };
-                }
-                for arg in args {
-                    cs.recycle(arg);
-                }
-                Ok(Col::F(out))
-            }
-            16 | 17 | 18 => {
-                let arg = args.into_iter().next().unwrap();
-                let result = match arg {
-                    Col::F(v) => {
-                        let mut out = cs.take_i();
-                        for (i, x) in v.iter().enumerate() {
-                            out[i] = match func {
-                                16 => *x as i64,
-                                17 => x.ceil() as i64,
-                                _ => x.floor() as i64,
-                            };
-                        }
-                        cs.recycle(Col::F(v));
-                        Col::I(out)
-                    }
-                    Col::I(v) => Col::I(v),
-                    Col::B(v) => {
-                        let mut out = cs.take_i();
-                        for (i, x) in v.iter().enumerate() {
-                            out[i] = (*x != 0) as i64;
-                        }
-                        cs.recycle(Col::B(v));
-                        Col::I(out)
-                    }
-                    Col::Const(v) => Col::Const(Value::I(match func {
-                        16 => v.to_i64(),
-                        17 => v.to_f64().ceil() as i64,
-                        _ => v.to_f64().floor() as i64,
-                    })),
-                };
-                Ok(result)
-            }
-            19 => {
-                let (t, dt) = (args[0].clone(), args[1].clone());
-                let mut out = cs.take_i();
-                for i in 0..len {
-                    let (tv, dtv) = (col_f64(&t, i), col_f64(&dt, i));
-                    out[i] = ((tv + 1e-3 * dtv) / dtv) as i64;
-                }
-                for arg in args {
-                    cs.recycle(arg);
-                }
-                Ok(Col::I(out))
-            }
-            _ => Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "unknown function id {func}"
-            ))),
-        }
-    }
-
-    fn neg_col(&self, col: Col, cs: &mut ColState) -> Col {
-        match col {
-            Col::F(mut v) => {
-                for x in &mut v {
-                    *x = -*x;
-                }
-                Col::F(v)
-            }
-            Col::I(mut v) => {
-                for x in &mut v {
-                    *x = x.wrapping_neg();
-                }
-                Col::I(v)
-            }
-            Col::B(v) => {
-                let mut out = cs.take_i();
-                for (i, x) in v.iter().enumerate() {
-                    out[i] = -((*x != 0) as i64);
-                }
-                cs.recycle(Col::B(v));
-                Col::I(out)
-            }
-            Col::Const(v) => Col::Const(match v {
-                Value::I(x) => Value::I(x.wrapping_neg()),
-                Value::F(x) => Value::F(-x),
-                Value::B(b) => Value::I(-(b as i64)),
-            }),
-        }
-    }
-
-    fn not_col(&self, col: Col, cs: &mut ColState) -> Col {
-        let len = cs.domain_len;
-        let mut out = cs.take_b();
-        for i in 0..len {
-            out[i] = (!col_bool(&col, i)) as u8;
-        }
-        cs.recycle(col);
-        Col::B(out)
-    }
-
-    fn contig_f64<'a>(&self, slot: usize, state: &'a ExecState) -> Option<&'a [f64]> {
-        if state.cur_kind[slot] == 2
-            && state.cur_dtype[slot] == DType::F64
-            && state.domain_is_range
-            && state.cur_index[slot] < 0
-        {
-            Some(unsafe {
-                std::slice::from_raw_parts(
-                    state.cur_ptrs[slot] as *const f64,
-                    state.domain.len(),
-                )
-            })
-        } else {
-            None
-        }
-    }
-
-    fn contig_i64<'a>(&self, slot: usize, state: &'a ExecState) -> Option<&'a [i64]> {
-        if state.cur_kind[slot] == 2
-            && state.cur_dtype[slot] == DType::I64
-            && state.domain_is_range
-            && state.cur_index[slot] < 0
-        {
-            Some(unsafe {
-                std::slice::from_raw_parts(
-                    state.cur_ptrs[slot] as *const i64,
-                    state.domain.len(),
-                )
-            })
-        } else {
-            None
-        }
-    }
-
-    fn binop_slot(
-        &self,
-        op: Arith,
-        slot: usize,
-        other: Col,
-        cs: &mut ColState,
-        state: &ExecState,
-        slot_is_left: bool,
-    ) -> PyResult<Col> {
-        if let Some(src) = self.contig_f64(slot, state) {
-            match &other {
-                Col::F(y) => {
-                    let mut out = cs.take_f();
-                    if slot_is_left {
-                        binop_f(op, src, y, &mut out)
-                    } else {
-                        binop_f(op, y, src, &mut out)
-                    }
-                    cs.recycle(other);
-                    return Ok(Col::F(out));
-                }
-                Col::Const(c) => {
-                    let mut out = cs.take_f();
-                    binop_f_const(op, src, c.to_f64(), &mut out, slot_is_left);
-                    cs.recycle(other);
-                    return Ok(Col::F(out));
-                }
-                _ => {}
-            }
-        }
-        if op != Arith::Div && op != Arith::Pow && is_int_kind(&other) {
-            if let Some(src) = self.contig_i64(slot, state) {
-                match &other {
-                    Col::I(y) => {
-                        let mut out = cs.take_i();
-                        if slot_is_left {
-                            binop_i(op, src, y, &mut out)
-                        } else {
-                            binop_i(op, y, src, &mut out)
-                        }
-                        cs.recycle(other);
-                        return Ok(Col::I(out));
-                    }
-                    Col::Const(Value::I(c)) => {
-                        let mut out = cs.take_i();
-                        binop_i_const(op, src, *c, &mut out, slot_is_left);
-                        cs.recycle(other);
-                        return Ok(Col::I(out));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let loaded = self.load_col(slot, state, cs)?;
-        Ok(if slot_is_left {
-            self.binop_cols(op, loaded, other, cs)
-        } else {
-            self.binop_cols(op, other, loaded, cs)
-        })
-    }
-
-    fn cmp_slot(
-        &self,
-        op: Cmp,
-        slot: usize,
-        other: Col,
-        cs: &mut ColState,
-        state: &ExecState,
-        slot_is_left: bool,
-    ) -> PyResult<Col> {
-        if let Some(src) = self.contig_f64(slot, state) {
-            match &other {
-                Col::F(y) => {
-                    let mut out = cs.take_b();
-                    if slot_is_left {
-                        cmp_f(op, src, y, &mut out)
-                    } else {
-                        cmp_f(op, y, src, &mut out)
-                    }
-                    cs.recycle(other);
-                    return Ok(Col::B(out));
-                }
-                Col::Const(c) => {
-                    let mut out = cs.take_b();
-                    cmp_f_const(op, src, c.to_f64(), &mut out, slot_is_left);
-                    cs.recycle(other);
-                    return Ok(Col::B(out));
-                }
-                _ => {}
-            }
-        }
-        if is_int_kind(&other) {
-            if let Some(src) = self.contig_i64(slot, state) {
-                match &other {
-                    Col::I(y) => {
-                        let mut out = cs.take_b();
-                        if slot_is_left {
-                            cmp_i(op, src, y, &mut out)
-                        } else {
-                            cmp_i(op, y, src, &mut out)
-                        }
-                        cs.recycle(other);
-                        return Ok(Col::B(out));
-                    }
-                    Col::Const(Value::I(c)) => {
-                        let mut out = cs.take_b();
-                        cmp_i_const(op, src, *c, &mut out, slot_is_left);
-                        cs.recycle(other);
-                        return Ok(Col::B(out));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let loaded = self.load_col(slot, state, cs)?;
-        Ok(if slot_is_left {
-            self.cmp_cols(op, loaded, other, cs)
-        } else {
-            self.cmp_cols(op, other, loaded, cs)
-        })
-    }
-
-    fn neg_slot(&self, slot: usize, state: &ExecState, cs: &mut ColState) -> PyResult<Col> {
-        if let Some(src) = self.contig_f64(slot, state) {
-            let mut out = cs.take_f();
-            for i in 0..out.len() {
-                out[i] = -src[i];
-            }
-            return Ok(Col::F(out));
-        }
-        if let Some(src) = self.contig_i64(slot, state) {
-            let mut out = cs.take_i();
-            for i in 0..out.len() {
-                out[i] = src[i].wrapping_neg();
-            }
-            return Ok(Col::I(out));
-        }
-        let col = self.load_col(slot, state, cs)?;
-        Ok(self.neg_col(col, cs))
-    }
-
-    fn not_slot(&self, slot: usize, state: &ExecState, cs: &mut ColState) -> PyResult<Col> {
-        if let Some(src) = self.contig_f64(slot, state) {
-            let mut out = cs.take_b();
-            for i in 0..out.len() {
-                out[i] = (src[i] == 0.0) as u8;
-            }
-            return Ok(Col::B(out));
-        }
-        if let Some(src) = self.contig_i64(slot, state) {
-            let mut out = cs.take_b();
-            for i in 0..out.len() {
-                out[i] = (src[i] == 0) as u8;
-            }
-            return Ok(Col::B(out));
-        }
-        let col = self.load_col(slot, state, cs)?;
-        Ok(self.not_col(col, cs))
-    }
-
-    fn call1_slot(
-        &self,
-        py: Python<'_>,
-        func: u8,
-        slot: usize,
-        state: &ExecState,
-        cs: &mut ColState,
-    ) -> PyResult<Col> {
-        if func <= 14 {
-            if let Some(src) = self.contig_f64(slot, state) {
-                let mut out = cs.take_f();
-                out.copy_from_slice(src);
-                match func {
-                    0 => map_f(&mut out, f64::exp),
-                    1 => map_f(&mut out, f64::ln),
-                    2 => map_f(&mut out, f64::log10),
-                    3 => map_f(&mut out, f64::sqrt),
-                    4 => map_f(&mut out, f64::sin),
-                    5 => map_f(&mut out, f64::cos),
-                    6 => map_f(&mut out, f64::tan),
-                    7 => map_f(&mut out, f64::sinh),
-                    8 => map_f(&mut out, f64::cosh),
-                    9 => map_f(&mut out, f64::tanh),
-                    10 => map_f(&mut out, f64::asin),
-                    11 => map_f(&mut out, f64::acos),
-                    12 => map_f(&mut out, f64::atan),
-                    13 => map_f(&mut out, f64::abs),
-                    _ => map_f(&mut out, |x| math1(14, x)),
-                }
-                return Ok(Col::F(out));
-            }
-        } else if let Some(src) = self.contig_f64(slot, state) {
-            // int / ceil / floor on a float64 array slot
-            let mut out = cs.take_i();
-            match func {
-                16 => { for i in 0..out.len() { out[i] = src[i] as i64; } }
-                17 => { for i in 0..out.len() { out[i] = src[i].ceil() as i64; } }
-                _ => { for i in 0..out.len() { out[i] = src[i].floor() as i64; } }
-            }
-            return Ok(Col::I(out));
-        }
-        let col = self.load_col(slot, state, cs)?;
-        self.call_cols(py, func, vec![col], cs)
-    }
-
-    fn run_columnar(
-        &self,
-        prog: &[Instr],
-        state: &ExecState,
-        cs: &mut ColState,
-        py: Python<'_>,
-    ) -> PyResult<()> {
-        let len = cs.domain_len;
-        for instr in prog {
-            match *instr {
-                Instr::Const(v) => cs.push(Col::Const(v)),
-                Instr::Load(slot) => {
-                    let col = self.load_col(slot, state, cs)?;
-                    cs.push(col);
-                }
-                Instr::Store { slot, cond } => {
-                    let col = cs.pop();
-                    self.store_col(slot, col, cond, state, cs)?;
-                }
-                Instr::LoadIndex => {
-                    let mut out = cs.take_i();
-                    for pos in 0..len {
-                        out[pos] = state.domain.at(pos);
-                    }
-                    cs.push(Col::I(out));
-                }
-                Instr::Dup => {
-                    let col = cs.stack.last().expect("columnar stack underflow").clone();
-                    cs.push(col);
-                }
-                Instr::Pop => {
-                    let col = cs.pop();
-                    cs.recycle(col);
-                }
-                Instr::Neg => {
-                    let col = cs.pop();
-                    let result = self.neg_col(col, cs);
-                    cs.push(result);
-                }
-                Instr::Not => {
-                    let col = cs.pop();
-                    let result = self.not_col(col, cs);
-                    cs.push(result);
-                }
-                Instr::BinOpSlotL { op, slot } => {
-                    let other = cs.pop();
-                    let col = self.binop_slot(op, slot, other, cs, state, true)?;
-                    cs.push(col);
-                }
-                Instr::BinOpSlotR { op, slot } => {
-                    let other = cs.pop();
-                    let col = self.binop_slot(op, slot, other, cs, state, false)?;
-                    cs.push(col);
-                }
-                Instr::CmpSlotL { op, slot } => {
-                    let other = cs.pop();
-                    let col = self.cmp_slot(op, slot, other, cs, state, true)?;
-                    cs.push(col);
-                }
-                Instr::CmpSlotR { op, slot } => {
-                    let other = cs.pop();
-                    let col = self.cmp_slot(op, slot, other, cs, state, false)?;
-                    cs.push(col);
-                }
-                Instr::NegSlot { slot } => {
-                    let col = self.neg_slot(slot, state, cs)?;
-                    cs.push(col);
-                }
-                Instr::NotSlot { slot } => {
-                    let col = self.not_slot(slot, state, cs)?;
-                    cs.push(col);
-                }
-                Instr::Call1Slot { func, slot } => {
-                    let col = self.call1_slot(py, func, slot, state, cs)?;
-                    cs.push(col);
-                }
-                Instr::BinOp(op) => {
-                    let b = cs.pop();
-                    let a = cs.pop();
-                    let col = self.binop_cols(op, a, b, cs);
-                    cs.push(col);
-                }
-                Instr::Cmp(op) => {
-                    let b = cs.pop();
-                    let a = cs.pop();
-                    let col = self.cmp_cols(op, a, b, cs);
-                    cs.push(col);
-                }
-                Instr::Band | Instr::Bor => {
-                    let is_and = matches!(instr, Instr::Band);
-                    let b = cs.pop();
-                    let a = cs.pop();
-                    let mut out = cs.take_b();
-                    match (&a, &b) {
-                        (Col::B(x), Col::B(y)) => {
-                            if is_and {
-                                for i in 0..len { out[i] = x[i] & y[i]; }
-                            } else {
-                                for i in 0..len { out[i] = x[i] | y[i]; }
-                            }
-                        }
-                        _ => {
-                            for i in 0..len {
-                                out[i] = if is_and {
-                                    (col_bool(&a, i) && col_bool(&b, i)) as u8
-                                } else {
-                                    (col_bool(&a, i) || col_bool(&b, i)) as u8
-                                };
-                            }
-                        }
-                    }
-                    cs.recycle(a);
-                    cs.recycle(b);
-                    cs.push(Col::B(out));
-                }
-                Instr::Select => {
-                    let b = cs.pop();
-                    let a = cs.pop();
-                    let cond = cs.pop();
-                    let result = if is_float_kind(&a) || is_float_kind(&b) {
-                        let mut out = cs.take_f();
-                        match (&cond, &a, &b) {
-                            (Col::B(c), Col::F(x), Col::F(y)) => {
-                                for i in 0..len {
-                                    out[i] = if c[i] != 0 { x[i] } else { y[i] };
-                                }
-                            }
-                            _ => {
-                                for i in 0..len {
-                                    out[i] = if col_bool(&cond, i) {
-                                        col_f64(&a, i)
-                                    } else {
-                                        col_f64(&b, i)
-                                    };
-                                }
-                            }
-                        }
-                        Col::F(out)
-                    } else if is_int_kind(&a) || is_int_kind(&b) {
-                        let mut out = cs.take_i();
-                        for i in 0..len {
-                            out[i] = if col_bool(&cond, i) {
-                                col_i64(&a, i)
-                            } else {
-                                col_i64(&b, i)
-                            };
-                        }
-                        Col::I(out)
-                    } else {
-                        let mut out = cs.take_b();
-                        for i in 0..len {
-                            out[i] = if col_bool(&cond, i) {
-                                col_bool(&a, i) as u8
-                            } else {
-                                col_bool(&b, i) as u8
-                            };
-                        }
-                        Col::B(out)
-                    };
-                    cs.recycle(cond);
-                    cs.recycle(a);
-                    cs.recycle(b);
-                    cs.push(result);
-                }
-                Instr::Call { func, argc } => {
-                    let mut args: Vec<Col> = Vec::with_capacity(argc as usize);
-                    for _ in 0..argc {
-                        args.push(cs.pop());
-                    }
-                    args.reverse();
-                    let col = self.call_cols(py, func, args, cs)?;
-                    cs.push(col);
-                }
-                Instr::CallTa { slot, argc } => {
-                    let mut args: Vec<Col> = Vec::with_capacity(argc as usize);
-                    for _ in 0..argc {
-                        args.push(cs.pop());
-                    }
-                    args.reverse();
-                    let (ptr, rows, cols, epsilon, k) = match &self.slots[slot] {
-                        Slot::TimedArray {
-                            ptr,
-                            rows,
-                            cols,
-                            epsilon,
-                            k,
-                        } => (*ptr, *rows, *cols, *epsilon, *k),
-                        _ => {
-                            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                                "call_ta on non-TimedArray slot",
-                            ))
-                        }
-                    };
-                    let mut out = cs.take_f();
-                    for i in 0..len {
-                        let idx = if argc == 2 {
-                            Some(col_i64(&args[1], i))
-                        } else {
-                            None
-                        };
-                        out[i] = ta_lookup(
-                            ptr,
-                            rows,
-                            cols,
-                            epsilon,
-                            k,
-                            col_f64(&args[0], i),
-                            idx,
-                        );
-                    }
-                    for arg in args {
-                        cs.recycle(arg);
-                    }
-                    cs.push(Col::F(out));
-                }
-                _ => {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                        "instruction not supported in columnar mode",
-                    ))
-                }
-            }
-        }
-        Ok(())
     }
 }
 
 #[pymethods]
 impl Program {
-    #[pyo3(signature = (domain_n=0, domain_array=None, materialize=None))]
+    #[pyo3(signature = (domain_n=0, domain_array=None, materialize=None, threshold_compact=None))]
     fn execute(
         &self,
         py: Python<'_>,
         domain_n: i64,
         domain_array: Option<&Bound<'_, PyAny>>,
         materialize: Option<Vec<(usize, Bound<'_, PyAny>)>>,
+        threshold_compact: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let compact = match threshold_compact {
+            Some(t) => {
+                let (cond_ptr, cond_dtype, cond_len) = array_ptr(&t.get_item(0)?)?;
+                let (ev_ptr, ev_dtype, ev_len) = array_ptr(&t.get_item(1)?)?;
+                let nr_obj = t.get_item(2)?;
+                let not_refr = if nr_obj.is_none() {
+                    None
+                } else {
+                    let (p, d, _) = array_ptr(&nr_obj)?;
+                    Some((p, d))
+                };
+                let ls_obj = t.get_item(3)?;
+                let lastspike = if ls_obj.is_none() {
+                    None
+                } else {
+                    Some(array_ptr(&ls_obj)?.0 as *mut f64)
+                };
+                let tv: f64 = t.get_item(4)?.extract()?;
+                Some(CompactInfo {
+                    cond_ptr,
+                    cond_dtype,
+                    cond_len,
+                    ev_ptr,
+                    ev_dtype,
+                    ev_len,
+                    not_refr,
+                    lastspike,
+                    t: tv,
+                })
+            }
+            None => None,
+        };
         let domain_is_range = domain_array.is_none();
         let domain = match domain_array {
             Some(arr) => {
@@ -2299,7 +1246,11 @@ impl Program {
                     cur_index.push(-1);
                     const_vals.push(*v);
                 }
-                Slot::ScalarArray { ptr, dtype } => {
+                Slot::ScalarArray {
+                    ptr,
+                    dtype,
+                    py_obj: _,
+                } => {
                     cur_ptrs.push(*ptr);
                     cur_kind.push(1);
                     cur_dtype.push(*dtype);
@@ -2345,8 +1296,23 @@ impl Program {
                     cur_index.push(-1);
                     const_vals.push(Value::F(0.0));
                 }
-                Slot::TimedArray { ptr, .. } => {
-                    cur_ptrs.push(*ptr as *mut u8);
+                Slot::TimedArray {
+                    rows,
+                    cols,
+                    py_obj,
+                    ..
+                } => {
+                    // Re-extract per execute so in-place buffer changes
+                    // (e.g. TimedArray values mutated between segments)
+                    // are honoured.
+                    let (p, d, len) = array_ptr(&py_obj.bind(py))?;
+                    let expected = *rows * if *cols == 0 { 1 } else { *cols };
+                    if d != DType::F64 || len != expected {
+                        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                            "TimedArray buffer changed shape/dtype",
+                        ));
+                    }
+                    cur_ptrs.push(p);
                     cur_kind.push(4);
                     cur_dtype.push(DType::F64);
                     cur_index.push(-1);
@@ -2377,7 +1343,7 @@ impl Program {
         };
         // JIT dispatch: compiled programs run natively; anything the
         // translator rejected (or a materialize slot it does not know)
-        // falls back to the VM/columnar paths below.
+        // falls back to the scalar VM paths below.
         let nslots = self.slots.len();
         let mut ftemps = vec![0.0f64; nslots];
         let mut itemps = vec![0i64; nslots];
@@ -2410,6 +1376,7 @@ impl Program {
                 domain_ptr,
                 &mat_ptrs,
             );
+            draw_error_check()?;
         } else {
             self.run_prog(&self.scalar_prog, &mut state, py, true)?;
         }
@@ -2422,8 +1389,9 @@ impl Program {
                 && state.domain_is_range
                 && n >= PAR_MIN
                 && cached_parallelism() > 1
+                && parallel_enabled()
             {
-                self.run_jit_parallel(jit, n as i64, &slot_ptrs, &ftemps, &itemps, &mat_ptrs);
+                self.run_jit_parallel(jit, n as i64, &slot_ptrs, &ftemps, &itemps, &mat_ptrs)?;
             } else {
                 call_jit_addr(
                     jit.func_addr,
@@ -2436,38 +1404,20 @@ impl Program {
                     domain_ptr,
                     &mat_ptrs,
                 );
+                draw_error_check()?;
             }
-            return Ok(());
-        }
+        } else {
         if scalar_jit.is_some() {
             self.sync_buffers_to_state(&ftemps, &itemps, &mut state);
         }
-        if let Some(columnar_prog) = &self.columnar_prog {
-            // Seed columnar temps from the scalar program's results (e.g.
-            // loop-invariant scalar temps such as ``_lio_*``).
-            let mut col_temps: Vec<Col> = Vec::with_capacity(self.slots.len());
-            for (slot_id, _) in self.slots.iter().enumerate() {
-                if state.cur_kind[slot_id] == 3 {
-                    col_temps.push(Col::Const(state.temps[slot_id]));
-                } else {
-                    col_temps.push(Col::Const(Value::F(0.0)));
-                }
-            }
-            let mut cs = ColState {
-                temps: col_temps,
-                stack: Vec::with_capacity(16),
-                free_f: Vec::new(),
-                free_i: Vec::new(),
-                free_b: Vec::new(),
-                domain_len: state.domain.len(),
-            };
-            self.run_columnar(columnar_prog, &state, &mut cs, py)?;
-        } else {
-            let n = state.domain.len();
-            for pos in 0..n {
-                state.pos = pos;
-                self.run_prog(&self.vector_prog, &mut state, py, false)?;
-            }
+        let n = state.domain.len();
+        for pos in 0..n {
+            state.pos = pos;
+            self.run_prog(&self.vector_prog, &mut state, py, false)?;
+        }
+        }
+        if let Some(c) = &compact {
+            compact_threshold(c);
         }
         Ok(())
     }
@@ -2488,7 +1438,7 @@ impl Program {
 // all parameters i64 (pointers passed as integers). Temp slots live in
 // per-execute f64/i64 buffer arrays indexed by slot; materialized temps
 // additionally write cast values to their scratch arrays at the current
-// position. Any unsupported construct bails out to the VM/columnar paths.
+// position. Any unsupported construct bails out to the scalar VM paths.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ty {
@@ -2539,8 +1489,10 @@ fn binop_result_ty(op: Arith, a: Ty, b: Ty) -> Ty {
 
 fn call_result_ty(func: u8) -> Result<Ty, String> {
     Ok(match func {
-        0..=15 => Ty::F,
-        16..=19 => Ty::I,
+        // ceil/floor return float in the Cython target (libm), unlike
+        // the numpy target's int32 cast; we match Cython.
+        0..=15 | 17 | 18 => Ty::F,
+        16 | 19 => Ty::I,
         20 | 21 => Ty::F,
         _ => return Err(format!("unknown func {func}")),
     })
@@ -2811,6 +1763,9 @@ struct Translator<'a, 'b> {
     p_rand: IrValue,
     p_mat_ptrs: IrValue,
     p_offset: IrValue,
+    // Slot base pointers loaded once in the entry block (they cannot
+    // change during execution), instead of reloading per access.
+    slot_ptr_vals: Vec<IrValue>,
     pos: IrValue,
     stack: Vec<(IrValue, Ty)>,
     temp_tys: Vec<Option<Ty>>,
@@ -2827,10 +1782,7 @@ impl<'a, 'b> Translator<'a, 'b> {
         self.bcx.ins().f64const(x)
     }
     fn slot_ptr(&mut self, slot: usize) -> IrValue {
-        let base = self.p_slot_ptrs;
-        self.bcx
-            .ins()
-            .load(ctypes::I64, MemFlags::new(), base, (slot * 8) as i32)
+        self.slot_ptr_vals[slot]
     }
 
     fn domain_value(&mut self) -> Result<IrValue, String> {
@@ -3119,7 +2071,12 @@ impl<'a, 'b> Translator<'a, 'b> {
                 Arith::Add => self.bcx.ins().iadd(a.0, b.0),
                 Arith::Sub => self.bcx.ins().isub(a.0, b.0),
                 Arith::Mul => self.bcx.ins().imul(a.0, b.0),
-                Arith::Mod => self.bcx.ins().srem(a.0, b.0),
+                Arith::Mod => {
+                    // Euclidean modulo: ((a % b) + b) % b, truncating srem.
+                    let r0 = self.bcx.ins().srem(a.0, b.0);
+                    let r1 = self.bcx.ins().iadd(r0, b.0);
+                    self.bcx.ins().srem(r1, b.0)
+                }
                 _ => return Err("bad int binop".into()),
             };
             Ok((v, Ty::I))
@@ -3201,15 +2158,13 @@ impl<'a, 'b> Translator<'a, 'b> {
             }
             17 => {
                 let x = self.to_f64(args[0]);
-                let c = self.bcx.ins().ceil(x);
-                let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, c);
-                Ok((v, Ty::I))
+                let v = self.bcx.ins().ceil(x);
+                Ok((v, Ty::F))
             }
             18 => {
                 let x = self.to_f64(args[0]);
-                let c = self.bcx.ins().floor(x);
-                let v = self.bcx.ins().fcvt_to_sint_sat(ctypes::I64, c);
-                Ok((v, Ty::I))
+                let v = self.bcx.ins().floor(x);
+                Ok((v, Ty::F))
             }
             19 => {
                 let t = self.to_f64(args[0]);
@@ -3337,6 +2292,14 @@ fn compile_jit_program(
     flag_builder
         .set("is_pic", "false")
         .map_err(|e| format!("{e}"))?;
+    // Cranelift defaults to opt_level="none" (completely unoptimized);
+    // speed optimization is essential for competitive kernels.
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| format!("{e}"))?;
+    flag_builder
+        .set("enable_verifier", "false")
+        .map_err(|e| format!("{e}"))?;
     let flags = cranelift::settings::Flags::new(flag_builder);
     let isa_builder = cranelift_native::builder().map_err(|msg| msg.to_string())?;
     let isa = isa_builder
@@ -3453,12 +2416,25 @@ fn compile_jit_program(
         p_rand: params[5],
         p_mat_ptrs: params[6],
         p_offset: params[7],
+        slot_ptr_vals: Vec::new(),
         pos: params[1],
         stack: Vec::new(),
         temp_tys: Vec::new(),
     };
 
     tr.bcx.switch_to_block(entry_block);
+    {
+        let base = tr.p_slot_ptrs;
+        let mut loaded = Vec::with_capacity(slots.len());
+        for slot in 0..slots.len() {
+            loaded.push(
+                tr.bcx
+                    .ins()
+                    .load(ctypes::I64, MemFlags::new(), base, (slot * 8) as i32),
+            );
+        }
+        tr.slot_ptr_vals = loaded;
+    }
     let zero = tr.iconst(0);
     tr.bcx.ins().jump(header, &[BlockArg::Value(zero)]);
     tr.bcx.switch_to_block(header);
@@ -3678,7 +2654,9 @@ fn compile_jit_program(
     tr.bcx.seal_all_blocks();
     let Translator { bcx, .. } = tr;
     bcx.finalize();
-    cranelift::verify_function(&ctx.func, &flags).map_err(|e| format!("verify: {e}"))?;
+    if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+        cranelift::verify_function(&ctx.func, &flags).map_err(|e| format!("verify: {e}"))?;
+    }
     module
         .define_function(func_id, &mut ctx)
         .map_err(|e| format!("{e}"))?;
@@ -3696,6 +2674,14 @@ fn compile_jit_program(
 /// Minimum domain length for parallel JIT execution. Below this the
 /// work per operation does not amortise dispatch latency.
 const PAR_MIN: usize = 16384;
+
+/// Parallel JIT execution is opt-in (env `BRIAN_RUST_PARALLEL=1`) until
+/// single-core performance and synapses are in shape; see DECISIONS.md.
+fn parallel_enabled() -> bool {
+    // Read per call (cheap relative to an execute) so tests and users
+    // can toggle it without restarting the process.
+    std::env::var_os("BRIAN_RUST_PARALLEL").is_some()
+}
 
 fn cached_parallelism() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3773,6 +2759,7 @@ struct ParJob {
 struct Pool {
     gen: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicUsize,
+    error: std::sync::atomic::AtomicBool,
     // Written by the dispatching thread before the Release bump of
     // `gen`, read by workers after an Acquire load observes the new
     // generation; overwritten only after every worker reported done.
@@ -3794,6 +2781,7 @@ fn par_pool() -> &'static std::sync::Arc<Pool> {
         let pool = std::sync::Arc::new(Pool {
             gen: std::sync::atomic::AtomicU64::new(0),
             done: std::sync::atomic::AtomicUsize::new(0),
+            error: std::sync::atomic::AtomicBool::new(false),
             job: std::cell::UnsafeCell::new(None),
             handles: std::sync::Mutex::new(Vec::new()),
             workers: nworkers,
@@ -3834,7 +2822,14 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
                 if let Some((start, len)) = range {
                     let mut ft = (*sf).clone();
                     let mut it = (*si).clone();
-                    call_jit_addr(fa, rs, len, start, &sp, &mut ft, &mut it, 0, &mp);
+                    // A panicking worker must still acknowledge the
+                    // generation, or the dispatcher would wait forever.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        call_jit_addr(fa, rs, len, start, &sp, &mut ft, &mut it, 0, &mp);
+                    }));
+                    if result.is_err() {
+                        pool.error.store(true, Release);
+                    }
                 }
             }
             // Every worker acknowledges every generation after reading
@@ -3869,7 +2864,7 @@ impl Program {
         seed_f: &[f64],
         seed_i: &[i64],
         mat_ptrs: &[i64],
-    ) {
+    ) -> PyResult<()> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let pool = par_pool();
         let nworkers = pool.workers as i64;
@@ -3927,6 +2922,12 @@ impl Program {
                 std::thread::yield_now();
             }
         }
+        if pool.error.swap(false, Release) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "worker thread panicked during parallel JIT execution",
+            ));
+        }
+        Ok(())
     }
 
     fn sync_state_to_buffers(&self, state: &ExecState, ftemps: &mut [f64], itemps: &mut [i64]) {

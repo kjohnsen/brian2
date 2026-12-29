@@ -354,9 +354,9 @@ class _Builder:
             name = node.func.id
             for arg in node.args:
                 self._infer(arg, scalar_mode)
-            if name in _MATH1 or name in ("rand", "randn", "clip"):
+            if name in _MATH1 or name in ("rand", "randn", "clip", "ceil", "floor"):
                 return "F"
-            if name in ("int", "ceil", "floor", "timestep"):
+            if name in ("int", "timestep"):
                 return "I"
             var = self.variables.get(name)
             if var is not None and _is_timedarray(var):
@@ -734,12 +734,10 @@ def _build_program(captured, variables, variable_indices, owner, device):
     builder = _Builder(variables, variable_indices, conditional_write, owner, device)
     scalar_prog = builder.compile_statements(scalar_code.get(None) or [], True)
     vector_prog = builder.compile_statements(vector_code.get(None) or [], False)
-    try:
-        columnar_prog = builder.compile_statements(
-            vector_code.get(None) or [], False, columnar=True
-        )
-    except _Unsupported:
-        columnar_prog = None
+    # The former columnar (whole-array) translation is gone: the Cranelift
+    # JIT covers these programs, and the scalar VM is the fallback. The
+    # columnar=True paths in compile_expr are retained but unused.
+    columnar_prog = None
     slots = builder.finalize_slots()
     return _BuiltProgram(
         scalar_prog,
@@ -860,7 +858,6 @@ class RustCodeObject(CodeObject):
         self._program = ext.compile_program(
             built.scalar_prog,
             built.vector_prog,
-            built.columnar_prog,
             built.slots,
             built.temp_types,
             self._domain_spec(),
@@ -986,16 +983,21 @@ class RustCodeObject(CodeObject):
         return None
 
     def _run_threshold(self):
-        self._program.execute(self._domain_n(), None, self._materialize)
-        events = np.nonzero(self._scratches["_cond"])[0]
-        eventspace = self._eventspace()
-        eventspace[: len(events)] = events.astype(eventspace.dtype, copy=False)
-        eventspace[-1] = len(events)
-        if self._template_kwds.get("_uses_refractory"):
-            not_refractory = self._cached_array("not_refractory", "not_refractory")
-            not_refractory[events] = False
-            lastspike = self._cached_array("lastspike", "lastspike")
-            lastspike[events] = self._scalar_value("t")
+        # Compaction of the materialized _cond scratch into the
+        # eventspace (and refractory bookkeeping) happens in Rust.
+        uses_refractory = bool(self._template_kwds.get("_uses_refractory"))
+        compact = (
+            self._scratches["_cond"],
+            self._eventspace(),
+            self._cached_array("not_refractory", "not_refractory")
+            if uses_refractory
+            else None,
+            self._cached_array("lastspike", "lastspike") if uses_refractory else None,
+            float(self._scalar_value("t")) if uses_refractory else 0.0,
+        )
+        self._program.execute(
+            self._domain_n(), None, self._materialize, compact
+        )
 
     def _run_statemonitor(self):
         owner = self.owner
