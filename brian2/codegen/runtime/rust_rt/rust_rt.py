@@ -1201,6 +1201,7 @@ class RustCodeObject(CodeObject):
             self.template_name in ("stateupdate", "threshold"),
             built.ir_scalar_prog,
             built.ir_vector_prog,
+            self.template_name,
         )
         # For the synapses template the spike queue object is stored
         # directly in the variables dict (Variables.add_object).
@@ -1634,6 +1635,7 @@ def _try_fuse_su_thr(su_co, thr_co):
             True,
             ir_scalar,
             ir_vector,
+            "fused_su_thr",
         )
         return program, [(cond_slot, thr_co._scratches["_cond"])]
     except Exception:

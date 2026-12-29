@@ -324,6 +324,14 @@ struct Program {
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
+    // Brian2 template this program was built for ("stateupdate",
+    // "threshold", "reset", ...; "fused_su_thr" for span-fused
+    // programs). Used to gate index-domain parallelism (resetter
+    // domains are unique-index eventspaces by construction).
+    template_name: String,
+    // True when neither bytecode program draws randomness (chunked
+    // parallel execution would otherwise interleave RNG draws).
+    prog_no_rand: bool,
 }
 
 fn decode_instrs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Instr>> {
@@ -1181,6 +1189,7 @@ fn compile_program(
     vec2_ok: bool,
     ir_scalar_prog: Option<&Bound<'_, PyAny>>,
     ir_vector_prog: Option<&Bound<'_, PyAny>>,
+    template_name: String,
 ) -> PyResult<Program> {
     let (rand_ptr, dt1, size) = array_ptr(rand_buffer)?;
     let (rand_idx, dt2, _) = array_ptr(rand_buffer_index)?;
@@ -1307,6 +1316,7 @@ fn compile_program(
     let vector_parallel_ok = ir_vector.is_some()
         && spec_v == DomainSpec::Range
         && prog_parallel_ok(&vector_prog_v, &slots_v);
+    let prog_no_rand = !prog_has_rand(&scalar_prog_v) && !prog_has_rand(&vector_prog_v);
     Ok(Program {
         scalar_prog: scalar_prog_v,
         vector_prog: vector_prog_v,
@@ -1333,6 +1343,8 @@ fn compile_program(
         avx_addr,
         avx_lanes,
         vector_parallel_ok,
+        template_name,
+        prog_no_rand,
     })
 }
 
@@ -2085,12 +2097,20 @@ impl Program {
         };
         let rand_state = &self.rand as *const RandState as i64;
         let n_dom = state.domain.len();
+        // Index-domain parallelism: only the resetter template, whose
+        // domain is a unique-index eventspace by construction (each
+        // position written at most once across all chunks), with no
+        // RNG draws. Parallelizing threshold here would be wrong
+        // (its domain is the full range anyway).
+        let parallel_index_ok = !state.domain_is_range
+            && self.template_name == "reset"
+            && self.prog_no_rand
+            && self.ir_vector.is_some();
         let parallel_will_run = mat_ok
-            && self.vector_parallel_ok
-            && state.domain_is_range
             && n_dom >= PAR_MIN
             && cached_parallelism() > 1
-            && parallel_enabled();
+            && parallel_enabled()
+            && ((self.vector_parallel_ok && state.domain_is_range) || parallel_index_ok);
         let vec2_addr = self.ir_vector2;
         let use_vec2 = !parallel_will_run
             && mat_ok
@@ -2216,7 +2236,11 @@ impl Program {
                 self.run_prog(&self.scalar_prog, &mut state, py, true)?;
                 self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
             }
-            if let Some(avx_addr) = self.avx_addr {
+            if let Some(avx_addr) = if state.domain_is_range {
+                self.avx_addr
+            } else {
+                None
+            } {
                 // Parallel AVX: lane-aligned chunks of the AVX kernel
                 // (same ABI/pos_offset), lane-layout seed buffers;
                 // the <lanes remainder runs the scalar IR kernel.
@@ -2238,6 +2262,7 @@ impl Program {
                     &iax,
                     &mat_ptrs,
                     lanes as i64,
+                    0,
                 )?;
                 if (n_dom as i64) > n_aligned {
                     if let Some(sa) = self.ir_vector {
@@ -2264,6 +2289,7 @@ impl Program {
                     &itemps,
                     &mat_ptrs,
                     1,
+                    domain_ptr,
                 )?;
             }
         } else if use_ir {
@@ -2321,7 +2347,11 @@ impl Program {
             }
         }
         if let Some(c) = &compact {
-            compact_threshold(c);
+            if parallel_enabled() && cached_parallelism() > 1 && c.cond_len >= PAR_MIN {
+                self.run_compact_parallel(c)?;
+            } else {
+                compact_threshold(c);
+            }
         }
         Ok(())
     }
@@ -2952,8 +2982,11 @@ impl<'a, 'b> Translator<'a, 'b> {
                 self.bcx.ins().iadd(pos, off)
             }
             DomainSpec::I32 => {
+                // pos_offset selects the starting position within the
+                // index array (parallel chunking); without it every
+                // chunk would re-read the array head.
                 let base = self.p_domain;
-                let pos = self.pos;
+                let pos = self.bcx.ins().iadd(self.pos, self.p_offset);
                 let four = self.iconst(4);
                 let off = self.bcx.ins().imul(pos, four);
                 let addr = self.bcx.ins().iadd(base, off);
@@ -2962,7 +2995,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             }
             DomainSpec::I64 => {
                 let base = self.p_domain;
-                let pos = self.pos;
+                let pos = self.bcx.ins().iadd(self.pos, self.p_offset);
                 let eight = self.iconst(8);
                 let off = self.bcx.ins().imul(pos, eight);
                 let addr = self.bcx.ins().iadd(base, off);
@@ -3889,6 +3922,11 @@ fn call_jit_addr(
 /// may alias). Temp-slot stores and materialized-temp writes are
 /// per-position and safe; every other slot access is read-only or
 /// position-disjoint for range domains.
+/// Whether the program draws randomness (funcs 20 = rand, 21 = randn).
+fn prog_has_rand(prog: &[Instr]) -> bool {
+    prog.iter().any(|i| matches!(i, Instr::Call { func, .. } if *func == 20 || *func == 21))
+}
+
 fn prog_parallel_ok(prog: &[Instr], slots: &[Slot]) -> bool {
     for instr in prog {
         match instr {
@@ -3909,14 +3947,68 @@ fn prog_parallel_ok(prog: &[Instr], slots: &[Slot]) -> bool {
 /// near-zero wake latency) and park during longer Python phases. The
 /// pool is created lazily on first parallel dispatch and lives for the
 /// process lifetime; there is no shutdown path (workers are detached).
+#[derive(Clone)]
+enum ParJobKind {
+    /// Run a JIT kernel over each range chunk (range or index domains;
+    /// `domain_ptr` is the index-array base, 0 for range domains).
+    Kernel {
+        func_addr: usize,
+        rand_state: i64,
+        slot_ptrs: std::sync::Arc<Vec<i64>>,
+        mat_ptrs: std::sync::Arc<Vec<i64>>,
+        seed_f: std::sync::Arc<Vec<f64>>,
+        seed_i: std::sync::Arc<Vec<i64>>,
+        domain_ptr: i64,
+    },
+    /// Threshold compaction scan over each range chunk: collects the
+    /// spiking positions (inline nr/lastspike side effects, exactly as
+    /// the serial pass does) into per-chunk result slots the dispatcher
+    /// merges in chunk order (bit-identical to the serial scan).
+    Compact {
+        cond_ptr: usize,
+        cond_dtype: DType,
+        nr: Option<(usize, DType)>,
+        lastspike: Option<usize>,
+        t: f64,
+        results: std::sync::Arc<Vec<std::sync::Mutex<Vec<i32>>>>,
+    },
+}
+
 struct ParJob {
-    func_addr: usize,
-    rand_state: i64,
-    slot_ptrs: std::sync::Arc<Vec<i64>>,
-    mat_ptrs: std::sync::Arc<Vec<i64>>,
-    seed_f: std::sync::Arc<Vec<f64>>,
-    seed_i: std::sync::Arc<Vec<i64>>,
+    kind: ParJobKind,
     ranges: Vec<(i64, i64)>, // per worker; caller takes ranges[workers]
+}
+
+/// One chunk of the parallel compaction scan; shared by pool workers
+/// and the dispatching thread so both paths are identical.
+#[allow(clippy::too_many_arguments)]
+fn compact_chunk(
+    cond_ptr: usize,
+    cond_dtype: DType,
+    nr: Option<(usize, DType)>,
+    lastspike: Option<usize>,
+    t: f64,
+    start: i64,
+    len: i64,
+    results: &[std::sync::Mutex<Vec<i32>>],
+    slot: usize,
+) {
+    let mut local: Vec<i32> = Vec::new();
+    for i in start..start + len {
+        let idx = i as usize;
+        if read_value(cond_ptr as *mut u8, cond_dtype, idx).to_bool() {
+            if let (Some((nr_ptr, nr_dtype)), Some(lsp)) = (nr, lastspike) {
+                write_value(nr_ptr as *mut u8, nr_dtype, idx, Value::B(false));
+                unsafe {
+                    *(lsp as *mut f64).add(idx) = t;
+                }
+            }
+            local.push(i as i32);
+        }
+    }
+    if let Some(cell) = results.get(slot) {
+        *cell.lock().unwrap() = local;
+    }
 }
 
 struct Pool {
@@ -3937,10 +4029,48 @@ struct Pool {
 // release/acquire protocol on `gen` described above.
 unsafe impl Sync for Pool {}
 
+/// Physical core count (SMT siblings share AVX units; oversubscribing
+/// them with chunk workers actively hurts). Reads sysfs topology on
+/// Linux, falling back to logical CPUs / 2.
+fn physical_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashSet;
+        let mut cores: HashSet<(String, String)> = HashSet::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let base = entry.path();
+                let pkg = std::fs::read_to_string(base.join("topology/physical_package_id"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let core = std::fs::read_to_string(base.join("topology/core_id"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if !core.is_empty() {
+                    cores.insert((pkg, core));
+                }
+            }
+        }
+        if cores.len() >= 2 {
+            return cores.len();
+        }
+    }
+    (cached_parallelism() / 2).max(1)
+}
+
 fn par_pool() -> &'static std::sync::Arc<Pool> {
     static POOL: std::sync::OnceLock<std::sync::Arc<Pool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let nworkers = cached_parallelism().saturating_sub(1);
+        // Workers = physical cores - 1 (the dispatching thread also
+        // runs a chunk). BRIAN_RUST_WORKERS overrides for tuning.
+        let nworkers = std::env::var("BRIAN_RUST_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| physical_cores().saturating_sub(1).max(1));
         let pool = std::sync::Arc::new(Pool {
             gen: std::sync::atomic::AtomicU64::new(0),
             done: std::sync::atomic::AtomicUsize::new(0),
@@ -3969,26 +4099,60 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
             // Release bump of `gen` that we just observed with Acquire,
             // and it does not overwrite it until we report done.
             let job = unsafe {
-                (*pool.job.get()).as_ref().map(|j| {
-                    (
-                        j.func_addr,
-                        j.rand_state,
-                        j.slot_ptrs.clone(),
-                        j.mat_ptrs.clone(),
-                        j.seed_f.clone(),
-                        j.seed_i.clone(),
-                        j.ranges.get(idx).copied(),
-                    )
-                })
+                (*pool.job.get())
+                    .as_ref()
+                    .map(|j| (j.kind.clone(), j.ranges.get(idx).copied()))
             };
-            if let Some((fa, rs, sp, mp, sf, si, range)) = job {
+            if let Some((kind, range)) = job {
                 if let Some((start, len)) = range {
-                    let mut ft = (*sf).clone();
-                    let mut it = (*si).clone();
                     // A panicking worker must still acknowledge the
                     // generation, or the dispatcher would wait forever.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        call_jit_addr(fa, rs, len, start, &sp, &mut ft, &mut it, 0, &mp);
+                        match &kind {
+                            ParJobKind::Kernel {
+                                func_addr,
+                                rand_state,
+                                slot_ptrs,
+                                mat_ptrs,
+                                seed_f,
+                                seed_i,
+                                domain_ptr,
+                            } => {
+                                let mut ft = (**seed_f).clone();
+                                let mut it = (**seed_i).clone();
+                                call_jit_addr(
+                                    *func_addr,
+                                    *rand_state,
+                                    len,
+                                    start,
+                                    slot_ptrs,
+                                    &mut ft,
+                                    &mut it,
+                                    *domain_ptr,
+                                    mat_ptrs,
+                                );
+                            }
+                            ParJobKind::Compact {
+                                cond_ptr,
+                                cond_dtype,
+                                nr,
+                                lastspike,
+                                t,
+                                results,
+                            } => {
+                                compact_chunk(
+                                    *cond_ptr,
+                                    *cond_dtype,
+                                    *nr,
+                                    *lastspike,
+                                    *t,
+                                    start,
+                                    len,
+                                    results,
+                                    idx,
+                                );
+                            }
+                        }
                     }));
                     if result.is_err() {
                         pool.error.store(true, Release);
@@ -4001,8 +4165,11 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
             pool.done.fetch_add(1, Release);
             continue;
         }
-        // Idle: spin briefly (covers inter-timestep Python gaps), then park.
-        for _ in 0..2000 {
+        // Idle: spin ~1ms (covers inter-dispatch gaps such as serial
+        // compaction between SU and threshold dispatches, which
+        // otherwise park/unpark all workers 400+ times per segment),
+        // then park.
+        for _ in 0..200_000 {
             std::hint::spin_loop();
             if pool.gen.load(Relaxed) != seen {
                 break;
@@ -4015,11 +4182,12 @@ fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
 }
 
 impl Program {
-    /// Run the IR vector kernel (`func_addr`) over disjoint range
-    /// chunks in parallel, each with its own temp buffers seeded from
-    /// the scalar program's outcome. Caller guarantees
-    /// `vector_parallel_ok`, a range domain, and a
-    /// `DomainSpec::Range` program.
+    /// Run the IR vector kernel (`func_addr`) over disjoint chunks in
+    /// parallel, each with its own temp buffers seeded from the scalar
+    /// program's outcome. Caller guarantees the program is
+    /// chunk-parallel-safe (`vector_parallel_ok` for range domains;
+    /// the resetter gate for index domains); `domain_ptr` is the
+    /// index-array base for index domains, 0 for range domains.
     fn run_jit_parallel(
         &self,
         func_addr: usize,
@@ -4029,6 +4197,7 @@ impl Program {
         seed_i: &[i64],
         mat_ptrs: &[i64],
         align: i64,
+        domain_ptr: i64,
     ) -> PyResult<()> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let pool = par_pool();
@@ -4055,12 +4224,15 @@ impl Program {
             // Release bump of `gen` after this write publishes it.
             let inner = unsafe { &mut *pool.job.get() };
             *inner = Some(ParJob {
-                func_addr,
-                rand_state: &self.rand as *const RandState as i64,
-                slot_ptrs: std::sync::Arc::new(slot_ptrs.to_vec()),
-                mat_ptrs: std::sync::Arc::new(mat_ptrs.to_vec()),
-                seed_f: std::sync::Arc::new(seed_f.to_vec()),
-                seed_i: std::sync::Arc::new(seed_i.to_vec()),
+                kind: ParJobKind::Kernel {
+                    func_addr,
+                    rand_state: &self.rand as *const RandState as i64,
+                    slot_ptrs: std::sync::Arc::new(slot_ptrs.to_vec()),
+                    mat_ptrs: std::sync::Arc::new(mat_ptrs.to_vec()),
+                    seed_f: std::sync::Arc::new(seed_f.to_vec()),
+                    seed_i: std::sync::Arc::new(seed_i.to_vec()),
+                    domain_ptr,
+                },
                 ranges,
             });
         }
@@ -4080,7 +4252,7 @@ impl Program {
                 slot_ptrs,
                 &mut ft,
                 &mut it,
-                0,
+                domain_ptr,
                 mat_ptrs,
             );
         }
@@ -4097,6 +4269,85 @@ impl Program {
                 "worker thread panicked during parallel JIT execution",
             ));
         }
+        Ok(())
+    }
+
+    /// Parallel threshold compaction: chunked scan via the pool,
+    /// merged in chunk order, so the eventspace contents (and the
+    /// trailing count) are bit-identical to the serial `compact` pass.
+    fn run_compact_parallel(&self, c: &CompactInfo) -> PyResult<()> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let pool = par_pool();
+        let nworkers = pool.workers as i64;
+        let n = c.cond_len as i64;
+        let parts = nworkers + 1;
+        let chunk = (n + parts - 1) / parts;
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut start = 0i64;
+        while start < n {
+            let len = chunk.min(n - start);
+            ranges.push((start, len));
+            start += len;
+        }
+        let results: std::sync::Arc<Vec<std::sync::Mutex<Vec<i32>>>> =
+            std::sync::Arc::new((0..ranges.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect());
+        let active_workers = pool.workers;
+        let main_range = ranges.get(pool.workers).copied();
+        {
+            let inner = unsafe { &mut *pool.job.get() };
+            *inner = Some(ParJob {
+                kind: ParJobKind::Compact {
+                    cond_ptr: c.cond_ptr as usize,
+                    cond_dtype: c.cond_dtype,
+                    nr: c.not_refr.map(|(p, d)| (p as usize, d)),
+                    lastspike: c.lastspike.map(|p| p as usize),
+                    t: c.t,
+                    results: results.clone(),
+                },
+                ranges,
+            });
+        }
+        pool.done.store(0, Release);
+        pool.gen.fetch_add(1, Release);
+        for h in pool.handles.lock().unwrap().iter() {
+            h.unpark();
+        }
+        if let Some((start, len)) = main_range {
+            compact_chunk(
+                c.cond_ptr as usize,
+                c.cond_dtype,
+                c.not_refr.map(|(p, d)| (p as usize, d)),
+                c.lastspike.map(|p| p as usize),
+                c.t,
+                start,
+                len,
+                &results,
+                pool.workers,
+            );
+        }
+        let mut spins = 0u32;
+        while pool.done.load(Acquire) < active_workers {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins % 100000 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        if pool.error.swap(false, Release) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "worker thread panicked during parallel compaction",
+            ));
+        }
+        // Deterministic merge in chunk order.
+        let mut offset = 0usize;
+        for cell in results.iter() {
+            let v = cell.lock().unwrap();
+            for &idx in v.iter() {
+                write_value(c.ev_ptr, c.ev_dtype, offset, Value::I(idx as i64));
+                offset += 1;
+            }
+        }
+        write_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1, Value::I(offset as i64));
         Ok(())
     }
 
