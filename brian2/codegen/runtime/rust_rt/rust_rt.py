@@ -68,12 +68,28 @@ _FUNC_IDS = {
             "exp", "log", "log10", "sqrt", "sin", "cos", "tan",
             "sinh", "cosh", "tanh", "arcsin", "arccos", "arctan",
             "abs", "sign", "clip", "int", "ceil", "floor",
-            "timestep", "rand", "randn",
+            "timestep", "rand", "randn", "log1p", "expm1", "exprel",
         ]
     )
 }
 SUPPORTED_FUNCTIONS = frozenset(_FUNC_IDS)
 _MATH1 = frozenset(list(_FUNC_IDS)[:15])  # one-argument math functions
+# Additional one-argument math functions appended after the original
+# ids (22/23/24); handled by dedicated call_ir arms in Rust.
+_EXTRA_MATH1 = frozenset(["log1p", "expm1", "exprel"])
+
+# Identities of Brian2's builtin rand/randn Function objects at import
+# time. The builder special-cases these names to draw from the device
+# buffers; if user code (or a test fixture) replaces them in
+# DEFAULT_FUNCTIONS, the draws would silently use the real buffers
+# instead of the replacement, so such programs must fall back.
+_BUILTIN_RAND_FUNCTIONS = {
+    name: DEFAULT_FUNCTIONS.get(name) for name in ("rand", "randn")
+}
+
+
+def _rand_is_builtin(name):
+    return DEFAULT_FUNCTIONS.get(name) is _BUILTIN_RAND_FUNCTIONS[name]
 
 
 def _is_timedarray(var):
@@ -272,6 +288,23 @@ class _Builder:
         # recorded arrays, which are handled Python-side by the template
         # glue and never referenced from statements).
 
+    def _synapse_index_name(self, name):
+        """Index-array variable for bare synapse `i`/`j`, or None.
+
+        In synapse programs (on_pre/on_post) `i`/`j` are real variables
+        but their values are the pre/post neuron indices, i.e. the
+        _presynaptic_idx/_postsynaptic_idx arrays indexed by the
+        synapse-domain position. Outside synapses `i` is the domain
+        index itself (handled by load_index).
+        """
+        if name == "i" and name in self.variables:
+            if "_presynaptic_idx" in self.variables:
+                return "_presynaptic_idx"
+        elif name == "j" and name in self.variables:
+            if "_postsynaptic_idx" in self.variables:
+                return "_postsynaptic_idx"
+        return None
+
     def _ensure_slot(self, name):
         if name in self.slot_by_name:
             return self.slot_by_name[name]
@@ -285,13 +318,32 @@ class _Builder:
             return self._add_slot(name, ["const", tag, value])
         if isinstance(var, ArrayVariable):
             arr = np.asarray(self.device.get_value(var))
-            kind = "scalar_array" if getattr(var, "scalar", False) else "array"
+            # Brian2 variable_indices semantics: "0" = constant index 0
+            # (read element 0), "_idx" = domain value, anything else =
+            # index array to read through (e.g. linked variables and
+            # _pre/_post accesses in synapse programs).
+            idx_name = self.variable_indices.get(name)
+            if idx_name is None and name.startswith("_source_"):
+                # Monitor/synapse statements reference sources as
+                # "_source_<var>"; indices are keyed by the bare name.
+                idx_name = self.variable_indices.get(name[len("_source_") :])
+            if idx_name is None:
+                idx_name = "_idx"
+            if getattr(var, "scalar", False) or idx_name == "0":
+                kind = "scalar_array"
+                index_slot = -1
+            else:
+                kind = "array"
+                if idx_name == "_idx" or idx_name == name:
+                    index_slot = -1
+                else:
+                    index_slot = self._ensure_slot(idx_name)
             slot = self._add_slot(
                 name,
                 [kind, _dtype_tag(var.dtype), arr,
-                 bool(isinstance(var, DynamicArrayVariable)), -1],
+                 bool(isinstance(var, DynamicArrayVariable)), index_slot],
             )
-            self._index_names[slot] = self.variable_indices.get(name, "_idx")
+            self._index_names[slot] = idx_name
             return slot
         if isinstance(var, (AuxiliaryVariable, Subexpression)):
             return self._temp_slot(name, getattr(var, "dtype", None))
@@ -386,7 +438,7 @@ class _Builder:
             name = node.func.id
             for arg in node.args:
                 self._infer(arg, scalar_mode)
-            if name in _MATH1 or name in ("rand", "randn", "clip", "ceil", "floor"):
+            if name in _MATH1 or name in _EXTRA_MATH1 or name in ("rand", "randn", "clip", "ceil", "floor"):
                 return "F"
             if name in ("int", "timestep"):
                 return "I"
@@ -463,6 +515,9 @@ class _Builder:
             else:
                 raise _Unsupported(f"unsupported constant {node.value!r}")
         elif isinstance(node, ast.Name):
+            idx_name = self._synapse_index_name(node.id)
+            if idx_name is not None:
+                node.id = idx_name
             if node.id == "i" and node.id not in self.slot_by_name:
                 if scalar_mode:
                     raise _Unsupported("index i in scalar statement")
@@ -642,13 +697,15 @@ class _Builder:
             raise _Unsupported("rand() under conditional evaluation in columnar mode")
         var = self.variables.get(name)
         expected = None
-        if name in _MATH1 or name in ("int", "ceil", "floor"):
+        if name in _MATH1 or name in _EXTRA_MATH1 or name in ("int", "ceil", "floor"):
             expected = 1
         elif name == "clip":
             expected = 3
         elif name == "timestep":
             expected = 2
         elif name in ("rand", "randn"):
+            if not _rand_is_builtin(name):
+                raise _Unsupported(f"{name} implementation replaced")
             expected = 0
         elif var is not None and _is_timedarray(var):
             expected = var.values.ndim
@@ -730,6 +787,9 @@ class _Builder:
                 return ("const", "f", node.value)
             raise _Unsupported(f"unsupported constant {node.value!r}")
         if isinstance(node, ast.Name):
+            idx_name = self._synapse_index_name(node.id)
+            if idx_name is not None:
+                node.id = idx_name
             if node.id == "i" and node.id not in self.slot_by_name:
                 if scalar_mode:
                     raise _Unsupported("index i in scalar statement")
@@ -809,13 +869,15 @@ class _Builder:
         name = node.func.id
         var = self.variables.get(name)
         expected = None
-        if name in _MATH1 or name in ("int", "ceil", "floor"):
+        if name in _MATH1 or name in _EXTRA_MATH1 or name in ("int", "ceil", "floor"):
             expected = 1
         elif name == "clip":
             expected = 3
         elif name == "timestep":
             expected = 2
         elif name in ("rand", "randn"):
+            if not _rand_is_builtin(name):
+                raise _Unsupported(f"{name} implementation replaced")
             expected = 0
         elif var is not None and _is_timedarray(var):
             expected = var.values.ndim
@@ -1010,6 +1072,18 @@ def _make_numpy_fallback(captured, owner, variables, variable_indices,
                     lines.append(f"{stmt.var} {op} {stmt.expr}")
         abstract_code = "\n".join(lines)
         override_conditional_write = None
+    # Upstream create_codeobj auto-registers a numpy implementation
+    # from the Python callable only when the target starts as numpy;
+    # when it switches a rust code object to the numpy fallback class
+    # it does not, so do it here (same mutation upstream performs).
+    from brian2.core.functions import Function
+
+    for var in variables.values():
+        if isinstance(var, Function) and var.pyfunc is not None:
+            try:
+                var.implementations[NumpyCodeObject]
+            except KeyError:
+                var.implementations.add_numpy_implementation(var.pyfunc)
     return get_device().code_object(
         owner=owner,
         name=name,
@@ -1069,6 +1143,16 @@ class RustCodeObject(CodeObject):
             )
         self = super().__new__(cls)
         self._built = built
+        # Capture scalar recorded source variables now: CodeObject
+        # creation replaces their entries in the variables dict with
+        # recording arrays before __init__ runs _setup_materialize.
+        self._scalar_sources = {}
+        for name in variables:
+            if name.startswith("_to_record_"):
+                varname = name[len("_to_record_") :]
+                src = variables.get("_source_" + varname, variables.get(varname))
+                if src is not None and getattr(src, "scalar", False):
+                    self._scalar_sources[name] = src
         return self
 
     def __init__(self, owner, code, variables, variable_indices, template_name,
@@ -1092,6 +1176,8 @@ class RustCodeObject(CodeObject):
         ext = _load_extension()
         device = self.device
         self._scratches = {}
+        if not hasattr(self, "_scalar_sources"):
+            self._scalar_sources = {}
         self._materialize = []
         self._materialize_spec = []
         self._cache = {}
@@ -1151,6 +1237,14 @@ class RustCodeObject(CodeObject):
                 self._materialize.append((slot_id, self._scratches[name]))
                 var = self.variables[name]
                 self._materialize_spec.append((slot_id, _dtype_tag(var.dtype)))
+            # Capture scalar source variables for broadcast recording
+            # (see _scalar_record_value). The source variable must be
+            # resolved now: after creation, Brian2 replaces entries in
+            # the code object's variables dict with recording arrays.
+            if name.startswith("_to_record_"):
+                src = self.variables.get(name[len("_to_record_") :])
+                if src is not None and getattr(src, "scalar", False):
+                    self._scalar_sources[name] = src
 
     def _domain_spec(self):
         """Domain array dtype for JIT compilation, or None to disable JIT."""
@@ -1287,6 +1381,12 @@ class RustCodeObject(CodeObject):
         t_data[-1] = self._scalar_value("_clock_t")
         for name, scratch in self._scratches.items():
             varname = name[len("_to_record_"):]
+            # Scalar source variables are only materialized at index 0
+            # (their statements are scalar-code only); broadcast the
+            # scalar value over the whole scratch row.
+            value = _scalar_record_value(self, varname)
+            if value is not None:
+                scratch[:] = value
             dyn = np.asarray(self.device.get_value(self.variables[varname]))
             dyn[-1, :] = scratch
 
@@ -1463,10 +1563,60 @@ def _prepare_span(network):
         print("brian2-rustrt: span session active", file=__import__("sys").stderr)
 
 
+def _scalar_record_value(codeobj, varname):
+    """Current value of a scalar recorded variable, or None.
+
+    Scalar source variables (e.g. a constant synapse delay) generate
+    scalar-code-only monitor statements, so the materialized scratch
+    row only receives element 0; callers broadcast the scalar value.
+    The source variable was captured at code-object creation
+    (_scalar_sources), before Brian2 replaced the variables-dict
+    entry with the recording array.
+    """
+    var = getattr(codeobj, "_scalar_sources", {}).get("_to_record_" + varname)
+    if var is not None:
+        return np.asarray(codeobj.device.get_value(var))
+    # Fallback: the built slot for the source variable is a
+    # scalar_array slot holding the live size-1 device array.
+    built = getattr(codeobj, "_built", None)
+    if built is not None:
+        # Monitor statements reference the source as "_source_<var>".
+        slot_id = built.slot_by_name.get(
+            "_source_" + varname, built.slot_by_name.get(varname)
+        )
+        if slot_id is not None and built.slots[slot_id][0] == "scalar_array":
+            return np.asarray(built.slots[slot_id][2])
+    return None
+
+
+def _scalar_only_recorded(codeobj, varname):
+    """True if the _to_record_<varname> slot is written by the scalar
+    program only (scalar source variable): per-step snapshots then
+    only carry index 0 and must be broadcast over the row."""
+    built = getattr(codeobj, "_built", None)
+    if built is None:
+        return False
+    rec_slot = built.slot_by_name.get("_to_record_" + varname)
+    if rec_slot is None:
+        return False
+
+    def writes(prog):
+        return any(
+            len(instr) > 1 and instr[0] in ("store", "store_op") and instr[1] == rec_slot
+            for instr in prog
+        )
+
+    return writes(built.scalar_prog) and not writes(built.vector_prog)
+
+
 def _flush_span(session):
     if session.flushed:
         return
     session.flushed = True
+    # Deactivate so later direct code-object calls (e.g.
+    # StateMonitor.record_single_timestep) take the per-op path
+    # instead of running another span step into a flushed session.
+    session.active = False
     for (codeobj, varnames), (t_arr, recs) in zip(
         session.statemonitors, session.rust.take_statemonitors()
     ):
@@ -1480,6 +1630,12 @@ def _flush_span(session):
         t_data = np.asarray(codeobj.device.get_value(t_var))
         t_data[old:] = t_arr
         for varname, rec in zip(varnames, recs):
+            # Scalar-program-only recordings (scalar source variables):
+            # only index 0 was materialized per step; broadcast each
+            # row's own index-0 snapshot over the row.
+            if _scalar_only_recorded(codeobj, varname):
+                rows = rec.reshape(len(t_arr), -1)
+                rows[:] = rows[:, [0]]
             dyn = np.asarray(codeobj.device.get_value(codeobj.variables[varname]))
             dyn[old:] = rec.reshape(len(t_arr), -1)
     for (codeobj, varnames), (i_arr, _t_arr, recs) in zip(
@@ -1492,10 +1648,14 @@ def _flush_span(session):
         old = int(n_array[0])
         owner.resize(old + len(i_arr))
         n_array[0] = old + len(i_arr)
-        dyn_i = np.asarray(codeobj.device.get_value(codeobj.variables["i"]))
-        dyn_i[old : old + len(i_arr)] = i_arr
-        dyn_t = np.asarray(codeobj.device.get_value(codeobj.variables["t"]))
-        dyn_t[old : old + len(i_arr)] = _t_arr
+        # record=False monitors have no "i"/"t" variables; the Rust
+        # side still buffers them, but there is nowhere to write.
+        if "i" in codeobj.variables:
+            dyn_i = np.asarray(codeobj.device.get_value(codeobj.variables["i"]))
+            dyn_i[old : old + len(i_arr)] = i_arr
+        if "t" in codeobj.variables:
+            dyn_t = np.asarray(codeobj.device.get_value(codeobj.variables["t"]))
+            dyn_t[old : old + len(i_arr)] = _t_arr
         for varname, rec in zip(varnames, recs):
             dyn = np.asarray(codeobj.device.get_value(codeobj.variables[varname]))
             dyn[old : old + len(i_arr)] = rec

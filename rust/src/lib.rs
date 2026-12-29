@@ -981,6 +981,8 @@ fn compile_ir_program(
                 decl1(module, &mut bcx, name, &mut frefs)?;
             }
         }
+        decl1(module, &mut bcx, "log1p", &mut frefs)?;
+        decl1(module, &mut bcx, "expm1", &mut frefs)?;
         {
             let s = Signature {
                 params: vec![AbiParam::new(ctypes::F64), AbiParam::new(ctypes::F64)],
@@ -1418,6 +1420,19 @@ impl ExecState {
 }
 
 /// One-argument math functions, ids 0..=14 (see `_FUNC_IDS` in rust_rt.py).
+/// Brian2's exprel (scipy.special semantics, matching the Cython
+/// implementation): 1.0 for |x| < 1e-16, inf for x > 717, else
+/// expm1(x) / x.
+fn exprel_fn(x: f64) -> f64 {
+    if x.abs() < 1e-16 {
+        1.0
+    } else if x > 717.0 {
+        f64::INFINITY
+    } else {
+        x.exp_m1() / x
+    }
+}
+
 fn math1(func: u8, x: f64) -> f64 {
     match func {
         0 => x.exp(),
@@ -1675,6 +1690,9 @@ impl Program {
             }
             20 => Value::F(self.draw(py, true)?),
             21 => Value::F(self.draw(py, false)?),
+            22 => Value::F(f(0).ln_1p()),
+            23 => Value::F(f(0).exp_m1()),
+            24 => Value::F(exprel_fn(f(0))),
             _ => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                     "unknown function id {func}"
@@ -3775,6 +3793,31 @@ impl<'a, 'b> Translator<'a, 'b> {
                 let c = self.bcx.ins().call(f, &[prand, which]);
                 Ok((self.bcx.inst_results(c)[0], Ty::F))
             }
+            22 | 23 => {
+                let x = self.to_f64(args[0]);
+                let name = if func == 22 { "log1p" } else { "expm1" };
+                let f = *self.frefs.get(name).ok_or("missing libm symbol")?;
+                let c = self.bcx.ins().call(f, &[x]);
+                Ok((self.bcx.inst_results(c)[0], Ty::F))
+            }
+            24 => {
+                // exprel: scipy/Brian2 semantics (see exprel_fn).
+                let x = self.to_f64(args[0]);
+                let ax = self.bcx.ins().fabs(x);
+                let eps = self.fconst(1e-16);
+                let small = self.bcx.ins().fcmp(FloatCC::LessThan, ax, eps);
+                let big_limit = self.fconst(717.0);
+                let big = self.bcx.ins().fcmp(FloatCC::GreaterThan, x, big_limit);
+                let f = *self.frefs.get("expm1").ok_or("missing libm symbol")?;
+                let c = self.bcx.ins().call(f, &[x]);
+                let e = self.bcx.inst_results(c)[0];
+                let mid = self.bcx.ins().fdiv(e, x);
+                let one = self.fconst(1.0);
+                let r1 = self.bcx.ins().select(small, one, mid);
+                let inf = self.fconst(f64::INFINITY);
+                let v = self.bcx.ins().select(big, inf, r1);
+                Ok((v, Ty::F))
+            }
             _ => Err(format!("unknown func {func}")),
         }
     }
@@ -3862,6 +3905,14 @@ extern "C" {
     fn pow(x: f64, y: f64) -> f64;
 }
 
+unsafe extern "C" fn log1p_c(x: f64) -> f64 {
+    x.ln_1p()
+}
+
+unsafe extern "C" fn expm1_c(x: f64) -> f64 {
+    x.exp_m1()
+}
+
 fn reg_fn1(b: &mut JITBuilder, name: &str, f: unsafe extern "C" fn(f64) -> f64) {
     b.symbol(name, f as usize as *const u8);
 }
@@ -3903,6 +3954,8 @@ fn make_jit_module() -> Result<JITModule, String> {
     reg_fn1(&mut builder, "asin", asin);
     reg_fn1(&mut builder, "acos", acos);
     reg_fn1(&mut builder, "atan", atan);
+    reg_fn1(&mut builder, "log1p", log1p_c);
+    reg_fn1(&mut builder, "expm1", expm1_c);
     reg_fn2(&mut builder, "pow", pow);
     {
         let f: unsafe extern "C" fn(*mut RandState, i64) -> f64 = brian_rand_draw;
@@ -3955,6 +4008,8 @@ fn compile_jit_program(
             decl1(&mut module, &mut bcx, name, &mut frefs)?;
         }
     }
+    decl1(&mut module, &mut bcx, "log1p", &mut frefs)?;
+    decl1(&mut module, &mut bcx, "expm1", &mut frefs)?;
     {
         let s = Signature {
             params: vec![AbiParam::new(ctypes::F64), AbiParam::new(ctypes::F64)],

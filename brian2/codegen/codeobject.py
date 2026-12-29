@@ -471,6 +471,14 @@ def create_runner_codeobj(
                 ):
                     # The target declares a fallback target (see above)
                     codeobj_class = codeobj_class.fallback_codeobj_class
+                    if codeobj_class is NumpyCodeObject and value.pyfunc is not None:
+                        # As above: switching to the numpy fallback
+                        # must also register the default numpy
+                        # implementation, or construction fails later.
+                        try:
+                            value.implementations[codeobj_class]
+                        except KeyError:
+                            value.implementations.add_numpy_implementation(value.pyfunc)
                 elif (
                     getattr(codeobj_class, "fallback_codeobj_class", None) is not None
                     and codeobj_class.supports_function(value)

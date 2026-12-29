@@ -433,6 +433,44 @@ stateupdate +0.021s, refractory excess +0.023s, threshold/reset
 the width/FMA limits but is parked: no compute-bound kernel dominates
 the profile, so it would chase the wrong bottleneck today.
 
+## Compute-heavy benchmarks and Brian2-suite soak
+
+`dev/bench_compute.py` adds the two missing model classes. HH
+(5000 neurons, exp-heavy gating): rust 0.461s vs Cython 0.240s vs
+NumPy 0.350s — rust loses because GCC vectorizes `exp` via libmvec
+under `-ffast-math` while Cranelift only emits scalar libcalls (and
+has no F64X4); FMA on/off is neutral (0.460s), confirming the cost is
+the transcendental calls. COBA (5000 LIF neurons, ~100k E/I
+conductance synapses with regular decay): rust 0.372s vs Cython
+0.477s vs NumPy 0.761s — rust wins; simple arithmetic loops are its
+best case.
+
+Soak: Brian2's own test suite (~800 tests, 30 files) run with
+`prefs.codegen.target = "rust"` forced per test (xdist plugin
+mimicking `brian2.test()`'s PreferencePlugin). Everything passes
+except test_GSL (18 tests; Brian2 itself raises NotImplementedError
+for the rust+GSL combination — expected) and the pre-existing
+`test_clear_cache` failure in test_codegen. One long test
+(`test_spikegenerator_rounding_long`, 305s through the NumPy
+fallback) passes given enough time. Bugs found and fixed by the
+soak: monkeypatched rand()/randn() were silently ignored (identity
+check -> fallback; fallback now also registers missing NumPy
+implementations from Python callables, in both `_make_numpy_fallback`
+and Brian2's `create_codeobj` fallback switch in codeobject.py —
+upstream only auto-registers when the target starts as NumPy);
+`record=False` monitors crashed span flush (`KeyError: 'i'`);
+`StateMonitor.record_single_timestep()` executed a phantom span step
+into an already-flushed session (flush now deactivates the session);
+scalar recorded variables (constant delays) recorded uninitialized
+scratch garbage (per-row broadcast of the index-0 snapshot for
+scalar-program-only recordings); synapse `i`/`j` and linked
+variables read wrong elements (`variable_indices` now honored in
+slot building: `"0"` -> scalar slot, named index -> `index_slot`,
+`_source_` prefix lookup; bare synapse `i`/`j` load through
+`_presynaptic_idx`/`_postsynaptic_idx`); and `log1p`/`expm1`/`exprel`
+were missing (implemented as ids 22-24, exprel with scipy/Brian2
+semantics). Parity suite remains 26/26.
+
 ## Build and run
 
 ```sh
