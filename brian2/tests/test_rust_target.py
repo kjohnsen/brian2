@@ -1,7 +1,8 @@
 """Tests for the Rust runtime target (`prefs.codegen.target = "rust"`).
 
-The Rust target is a bytecode-VM interpreter: it executes Brian2's
-operations with a pre-compiled Rust extension and compiles no model code.
+The Rust target executes Brian2's operations with a pre-compiled Rust
+extension (bytecode VM with an in-process Cranelift JIT); it generates
+and compiles no model source files.
 These tests pin its contract:
 
 * bit-exact agreement with the Cython target compiled with strict IEEE
@@ -73,7 +74,8 @@ def test_rust_target_registered():
     assert RustCodeObject.class_name == "rust"
     assert RustCodeObject.is_available()
     assert RustCodeObject.supports_template("stateupdate")
-    assert not RustCodeObject.supports_template("synapses")
+    assert RustCodeObject.supports_template("synapses")
+    assert RustCodeObject.supports_template("synapses_push_spikes")
 
 
 @requires_strict_cython
@@ -356,30 +358,133 @@ def test_timedarray_mutation_between_segments():
     assert rv[-1, -1] > rv[-1, 10]  # second segment actually integrated ta==1
 
 
-def test_synapses_fall_back_and_still_match_numpy():
-    # Synapses are milestone 2: until then their operations fall back to
-    # numpy per operation, while neuron operations run on the VM.
-    def build(target_name):
-        with target(target_name):
-            G = b2.NeuronGroup(
-                10, "dv/dt = (-v)/(10*ms) : 1", threshold="v>1", reset="v=0"
-            )
-            G.v = np.linspace(0.5, 1.5, 10)
-            S = b2.Synapses(G, G, "w : 1", on_pre="v_post += w")
-            S.connect(i=[0, 1, 2], j=[3, 4, 5])
-            S.w = [0.3, 0.4, 0.5]
-            M = b2.SpikeMonitor(G)
-            net = b2.Network(G, S, M)
-            net.run(50 * ms)
-            syn_classes = {
-                type(o.codeobj).__name__
-                for o in S.contained_objects
-                if getattr(o, "codeobj", None) is not None
-            }
-            return np.asarray(M.i), np.asarray(M.t), syn_classes
+def _synapse_model(target_name, strict=False, on_pre=None, seed=None):
+    with target(target_name, strict=strict):
+        from brian2.devices.device import get_device
 
-    ri, rt, rclasses = build("rust")
-    ni, nt, _ = build("numpy")
-    assert "NumpyCodeObject" in rclasses  # synapse ops fell back
+        G = b2.NeuronGroup(
+            8, "dv/dt = (3.0 - v)/(10*ms) : 1\nw : 1",
+            threshold="v>1.5", reset="v=0", refractory=5 * ms, method="euler",
+        )
+        G.v = np.linspace(0, 2, 8)
+        H = b2.NeuronGroup(
+            8, "dv/dt = (-v)/(10*ms) : 1",
+            threshold="v>0.35", reset="v=0", method="euler",
+        )
+        S = b2.Synapses(
+            G, H,
+            "dweight/dt = -weight/(20*ms) : 1 (event-driven)\n"
+            "dfacil/dt = -facil/(5*ms) : 1",
+            on_pre=on_pre or "v_post += weight; weight *= 0.9; facil = v_pre * 0.5",
+            on_post="weight += 0.05",
+            delay=0.3 * ms,
+        )
+        # Two synapses onto the same post neuron from one pre spike
+        # exercise accumulation order.
+        S.connect(i=[0, 0, 1, 2, 2, 3], j=[1, 1, 2, 3, 4, 0])
+        S.weight = np.linspace(0.1, 0.6, len(S))
+        MH = b2.SpikeMonitor(H)
+        SM = b2.StateMonitor(H, "v", record=True)
+        SW = b2.StateMonitor(S, "weight", record=True)
+        net = b2.Network(G, H, S, MH, SM, SW)
+        if seed is not None:
+            b2.seed(seed)
+        net.run(100 * ms)
+        syn_classes = {
+            type(o.codeobj).__name__
+            for o in S.contained_objects
+            if getattr(o, "codeobj", None) is not None
+        }
+        span_active = getattr(get_device(), "_rust_span_session", None) is not None
+        return (
+            np.asarray(MH.i), np.asarray(MH.t), np.asarray(SM.v),
+            np.asarray(SW.weight), np.asarray(S.facil).copy(),
+            np.asarray(S.weight).copy(), syn_classes, span_active,
+        )
+
+
+@requires_strict_cython
+def test_synapses_bit_exact_vs_strict_cython():
+    ri, rt, rv, rw, rfac, rwt, rclasses, span_active = _synapse_model("rust")
+    ci, ct, cv, cw, cfac, cwt, _, _ = _synapse_model("cython", strict=True)
+    assert len(ri) > 0  # post spikes happened (on_post exercised)
+    assert "RustCodeObject" in rclasses  # synapse ops did not fall back
+    assert span_active  # whole network ran as one Rust span
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+    assert np.array_equal(rw, cw)
+    assert np.array_equal(rfac, cfac)
+    assert np.array_equal(rwt, cwt)
+
+
+@requires_strict_cython
+def test_synapses_perop_bit_exact_vs_strict_cython(monkeypatch):
+    monkeypatch.setenv("BRIAN_RUST_NO_SPAN", "1")
+    ri, rt, rv, rw, rfac, rwt, rclasses, span_active = _synapse_model("rust")
+    ci, ct, cv, cw, cfac, cwt, _, _ = _synapse_model("cython", strict=True)
+    assert not span_active
+    assert "RustCodeObject" in rclasses
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+    assert np.array_equal(rw, cw)
+    assert np.array_equal(rfac, cfac)
+    assert np.array_equal(rwt, cwt)
+
+
+@requires_strict_cython
+def test_synapses_stochastic_bit_exact_vs_strict_cython():
+    on_pre = "v_post += weight * (rand() < 0.5)"
+    ri, rt, rv, *_ = _synapse_model("rust", on_pre=on_pre, seed=42)
+    ci, ct, cv, *_ = _synapse_model("cython", strict=True, on_pre=on_pre, seed=42)
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+@requires_strict_cython
+def test_synapses_subgroups_delays_reconnect_bit_exact():
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                10, "dv/dt = (3.0 - v)/(10*ms) : 1",
+                threshold="v>1.5", reset="v=0", method="euler",
+            )
+            G.v = np.linspace(0, 2, 10)
+            H = b2.NeuronGroup(
+                10, "dv/dt = (-v)/(10*ms) : 1",
+                threshold="v>0.35", reset="v=0", method="euler",
+            )
+            S = b2.Synapses(G[2:8], H[1:9], "weight : 1", on_pre="v_post += weight")
+            S.connect(i=[0, 1, 2], j=[0, 0, 3])
+            S.weight = 0.4
+            S.delay = np.array([0.1, 0.5, 1.0]) * ms
+            MH = b2.SpikeMonitor(H)
+            SM = b2.StateMonitor(H, "v", record=True)
+            net = b2.Network(G, H, S, MH, SM)
+            net.run(30 * ms)
+            S.connect(i=[3], j=[5])  # connect between segments
+            net.run(30 * ms)
+            return np.asarray(MH.i), np.asarray(MH.t), np.asarray(SM.v)
+
+    ri, rt, rv = build("rust")
+    ci, ct, cv = build("cython", strict=True)
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+def test_synapses_unsupported_function_falls_back_to_numpy():
+    # poisson() in on_pre is not implemented by the VM: the synapse
+    # pathway must fall back to numpy (giving identical results to the
+    # pure numpy target) instead of failing.
+    on_pre = "v_post += weight * poisson(1.0)"
+    ri, rt, rv, _, _, _, rclasses, _ = _synapse_model("rust", on_pre=on_pre, seed=42)
+    ni, nt, nv, *_ = _synapse_model("numpy", on_pre=on_pre, seed=42)
+    assert "NumpyCodeObject" in rclasses
     assert np.array_equal(ri, ni)
     assert np.array_equal(rt, nt)
+    assert np.array_equal(rv, nv)

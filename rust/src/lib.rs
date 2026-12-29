@@ -1450,6 +1450,8 @@ enum SpanTemplate {
     Reset,
     StateMonitor,
     SpikeMonitor,
+    Synapses,
+    PushSpikes,
 }
 
 struct SpanParticipant {
@@ -1472,6 +1474,8 @@ struct SpanParticipant {
     spike_i: Vec<i64>,
     spike_t: Vec<f64>,
     spike_rec_buffers: Vec<Vec<Value>>,
+    queue: Option<Py<PyAny>>,
+    pathway: Option<Py<PyAny>>,
 }
 
 fn span_domain(ptr: *const u8, dtype: DType, len: usize) -> PyResult<Domain> {
@@ -1576,6 +1580,8 @@ impl SpanSession {
                 "reset" => SpanTemplate::Reset,
                 "statemonitor" => SpanTemplate::StateMonitor,
                 "spikemonitor" => SpanTemplate::SpikeMonitor,
+                "synapses" => SpanTemplate::Synapses,
+                "synapses_push_spikes" => SpanTemplate::PushSpikes,
                 other => {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "unknown span template {other}"
@@ -1588,6 +1594,14 @@ impl SpanSession {
             let lastspike = dec("lastspike")?.map(|(p, _, _)| p as *mut f64);
             let indices = dec("indices")?.map(|(p, d, l)| (p as *const u8, d, l));
             let count = dec("count")?.map(|(p, d, _)| (p, d));
+            let queue: Option<Py<PyAny>> = match extras.get_item("queue")? {
+                Some(obj) if !obj.is_none() => Some(obj.unbind()),
+                _ => None,
+            };
+            let pathway: Option<Py<PyAny>> = match extras.get_item("pathway")? {
+                Some(obj) if !obj.is_none() => Some(obj.unbind()),
+                _ => None,
+            };
             let mut rec_scratches = Vec::new();
             if let Some(list) = extras.get_item("scratches")? {
                 let list = list.cast::<pyo3::types::PyList>()?;
@@ -1629,6 +1643,8 @@ impl SpanSession {
                 spike_i: Vec::new(),
                 spike_t: Vec::new(),
                 spike_rec_buffers: vec![Vec::new(); nrec],
+                queue,
+                pathway,
             });
         }
         Ok(SpanSession { participants, dt })
@@ -1748,6 +1764,56 @@ impl SpanSession {
                             p.spike_rec_buffers[si].push(v);
                         }
                     }
+                }
+                SpanTemplate::PushSpikes => {
+                    let pathway = p
+                        .pathway
+                        .as_ref()
+                        .expect("push_spikes participant without pathway");
+                    pathway.bind(py).call_method0("push_spikes")?;
+                }
+                SpanTemplate::Synapses => {
+                    // Mirror the runtime templates: peek the ready
+                    // synapse ids, execute the per-synapse program over
+                    // them (compiled for an i32 domain), then advance
+                    // the queue -- also when nothing is ready.
+                    let queue = p
+                        .queue
+                        .as_ref()
+                        .expect("synapses participant without queue");
+                    let queue = queue.bind(py);
+                    let spiking = queue.call_method0("peek")?;
+                    let (ptr, dtype, len) = array_ptr(&spiking)?;
+                    if len > 0 {
+                        let prog = p.program.bind(py).borrow();
+                        match dtype {
+                            DType::I32 => {
+                                prog.execute_core(
+                                    py,
+                                    Domain::I32(ptr as *const i32, len),
+                                    p.mats.clone(),
+                                    None,
+                                )?;
+                            }
+                            DType::I64 => {
+                                let owned: Vec<i32> = (0..len)
+                                    .map(|j| read_value(ptr, dtype, j).to_i64() as i32)
+                                    .collect();
+                                prog.execute_core(
+                                    py,
+                                    Domain::I32(owned.as_ptr(), owned.len()),
+                                    p.mats.clone(),
+                                    None,
+                                )?;
+                            }
+                            _ => {
+                                return Err(pyo3::exceptions::PyValueError::new_err(
+                                    "synapse queue peek must be int32 or int64",
+                                ))
+                            }
+                        }
+                    }
+                    queue.call_method0("advance")?;
                 }
             }
         }

@@ -89,6 +89,14 @@ class RustCodeGenerator(CodeGenerator):
 
     class_name = "rust"
 
+    def get_array_name(self, var, access_data=True):
+        # Instance method (the base class version is a staticmethod) so
+        # that the bound method handed to our template carries the
+        # generator instance: _CapturedCode uses it to recover the
+        # abstract code and conditional-write overrides needed to build
+        # a numpy fallback code object when the VM compiler bails out.
+        return super().get_array_name(var, access_data=access_data)
+
     def translate(self, code, dtype):
         # Stash the abstract code so that a fallback code object can be
         # constructed through the standard device machinery if needed.
@@ -148,6 +156,8 @@ _TEMPLATES = {
         set(),
         False,
     ),
+    "synapses": ({"_queue"}, set(), False),
+    "synapses_push_spikes": (set(), set(), False),
 }
 SUPPORTED_TEMPLATES = frozenset(_TEMPLATES)
 
@@ -770,16 +780,30 @@ def _make_numpy_fallback(captured, owner, variables, variable_indices,
     from brian2.devices.device import get_device
 
     generator = captured.generator
+    if generator is not None:
+        abstract_code = generator._abstract_code
+        override_conditional_write = generator.override_conditional_write
+    else:
+        # Defensive: reconstruct abstract code from the captured
+        # statements (scalar block first, as templates execute it).
+        lines = []
+        for block in (captured.scalar_code, captured.vector_code):
+            for stmts in (block or {}).values():
+                for stmt in stmts:
+                    op = "=" if stmt.op == ":=" else stmt.op
+                    lines.append(f"{stmt.var} {op} {stmt.expr}")
+        abstract_code = "\n".join(lines)
+        override_conditional_write = None
     return get_device().code_object(
         owner=owner,
         name=name,
-        abstract_code=generator._abstract_code,
+        abstract_code=abstract_code,
         variables=variables,
         template_name=template_name,
         variable_indices=variable_indices,
         codeobj_class=NumpyCodeObject,
         template_kwds=dict(captured.template_kwds),
-        override_conditional_write=generator.override_conditional_write,
+        override_conditional_write=override_conditional_write,
         compiler_kwds={},
     )
 
@@ -868,6 +892,11 @@ class RustCodeObject(CodeObject):
             device.randn_buffer,
             device.randn_buffer_index,
         )
+        # For the synapses template the spike queue object is stored
+        # directly in the variables dict (Variables.add_object).
+        self._queue = (
+            self.variables.get("_queue") if self.template_name == "synapses" else None
+        )
         _install_span_hook()
 
     # -- helpers ------------------------------------------------------------
@@ -907,6 +936,9 @@ class RustCodeObject(CodeObject):
         template = self.template_name
         if template in ("stateupdate", "threshold"):
             return "range"
+        if template == "synapses":
+            # SpikeQueue.peek() returns an int32 synapse-id array.
+            return "i32"
         var = None
         if template in ("reset", "spikemonitor"):
             var = self._template_kwds.get("eventspace_variable")
@@ -961,6 +993,8 @@ class RustCodeObject(CodeObject):
     def run_block(self, block):
         if block == "before_run":
             self._cache.clear()
+            if self.template_name == "synapses_push_spikes":
+                self.owner.initialise_queue()
             return None
         if block == "after_run":
             session = getattr(self.device, "_rust_span_session", None)
@@ -996,6 +1030,10 @@ class RustCodeObject(CodeObject):
             self._run_statemonitor()
         elif template == "spikemonitor":
             self._run_spikemonitor()
+        elif template == "synapses":
+            self._run_synapses()
+        elif template == "synapses_push_spikes":
+            self.owner.push_spikes()
         else:  # pragma: no cover - rerouted to fallback during creation
             raise RuntimeError(f"Rust target does not implement {template}")
         return None
@@ -1055,6 +1093,18 @@ class RustCodeObject(CodeObject):
             dyn[curlen:newlen] = scratch[:n_events]
         count = self._cached_array("count", "count")
         count[events - start] += 1
+
+    def _run_synapses(self):
+        # Mirror of the runtime templates: execute the on_pre/on_post
+        # body once per ready synapse (in queue order), then advance
+        # the queue -- also when nothing is ready, to keep the delay
+        # buckets in step.
+        queue = self._queue
+        spiking = queue.peek()
+        if len(spiking):
+            arr = np.ascontiguousarray(spiking, dtype=np.int32)
+            self._program.execute(0, arr, self._materialize)
+        queue.advance()
 
 
 # -- Span sessions: Rust-owned timestep loop for eligible networks -------
@@ -1122,6 +1172,12 @@ def _participant_spec(codeobj):
                 for name, arr in codeobj._scratches.items()
             ],
         }
+    elif template == "synapses":
+        extras = {"queue": codeobj._queue}
+    elif template == "synapses_push_spikes":
+        # The owner is the SynapticPathway; Rust calls its push_spikes()
+        # once per tick.
+        extras = {"pathway": codeobj.owner}
     spec = (codeobj._program, template, domain_n, codeobj._materialize, extras)
     varnames = [name for name, _arr in extras.get("scratches", [])]
     return spec, varnames

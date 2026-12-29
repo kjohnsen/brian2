@@ -264,6 +264,46 @@ still earns its keep for the scalar-VM fallback, the parallel and span
 dispatch paths, and debuggability; synapses (milestone 2) come first
 on the existing intermediate.
 
+## Milestone 2: synapses as single-pass per-synapse loops
+
+Brian2's runtime synapse machinery is already shaped for us: a
+`SpikeQueue` (delays included) hands each timestep the list of ready
+synapse ids (`peek()`), and the Cython template executes the
+on_pre/on_post body once per synapse in that order. We mirror it
+exactly: the "synapses" template compiles through the existing builder
+(synapse variables indexed by `_idx`, pre/post variables by two-level
+indirection through `_synaptic_pre`/`_synaptic_post` — both engines
+already implement that), executes over the peeked i32 id array as the
+domain, and calls `advance()` afterwards (also on empty peeks, to keep
+delay buckets in step). `+=` on post variables is load-modify-store,
+which is bit-exact under the sequential per-synapse order and matches
+Cython's addition order. `synapses_push_spikes` is a thin code object
+whose before-run block calls `initialise_queue()` and whose run calls
+`push_spikes()` on the pathway. Connect-time templates
+(`synapses_create_array`/`_create_generator`) stay on the numpy
+fallback — one-time setup, not per-step work. Both new templates join
+span sessions (queue peek/execute/advance and pathway push are Python
+calls from Rust, once per participant per tick); multi-clock synapse
+setups remain ineligible and use per-op dispatch.
+
+Also fixed during this milestone: the supported-template numpy
+fallback always crashed (`captured.generator` was always None because
+`get_array_name` is a staticmethod). `RustCodeGenerator.get_array_name`
+is now an instance method so the generator (abstract code +
+conditional-write overrides) is captured properly, with statement-based
+abstract-code reconstruction as a defensive fallback.
+
+Verified bit-exact vs strict-IEEE Cython (span and per-op): constant
+and variable delays, subgroups, event-driven decay inlined at events,
+on_post, duplicate-target accumulation order, `v_pre` reads, seeded
+rand() in on_pre, and connect() between segments. Unsupported
+functions in on_pre (e.g. poisson) fall back per-operation to numpy
+with numpy-identical results. Bench (`dev/bench_synapses.py`, 2k+2k
+neurons, ~79k synapses, 200 ms): rust 0.149s vs numpy 0.290s vs
+cython ~0.13s steady — ~1.9x ahead of numpy synapses, within ~15% of
+Cython, with no compile time. Span vs per-op is a wash here (queue
+calls dominate dispatch at this event rate).
+
 ## Build and run
 
 ```sh
@@ -283,6 +323,7 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(13 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
-RK4/exponential-Euler, TimedArray, subgroup cases; ULP agreement vs default
-Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`.
+(17 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
+RK4/exponential-Euler, TimedArray, subgroup and synapse cases; ULP agreement vs
+default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
+`python dev/bench_synapses.py`.
