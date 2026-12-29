@@ -342,6 +342,47 @@ lane stride, silently skipping every second pair and writing past
 array ends (heap corruption). Covered now by odd-N and on/off
 equivalence tests; all 19 parity tests pass with vec2 active.
 
+## Milestone 4: AST->SSA typed IR (dual emission, bytecode retained)
+
+The Python builder now dual-emits a typed tree IR alongside the
+bytecode program, sharing one slot table (`compile_expr_ir` /
+`compile_statements_ir` in rust_rt.py; `_BuiltProgram.ir_scalar_prog /
+ir_vector_prog`). The Rust side decodes it (`IrExpr`/`IrStmt`) and
+translates straight to Cranelift SSA on top of the same `Translator`
+helpers the bytecode translator uses (`load_slot`, `store_slot`,
+`binop_ir`, `cmp_ir`, `select_ir`, `call_ir`, `call_ta_ir`, plus
+`neg_ir`/`not_ir` extracted for sharing) — no stack machine exists in
+the IR path. Eligibility mirrors the bytecode validation: rand()/randn()
+in short-circuit positions, conditional writes, subscripts and unknown
+calls make the whole program IR-ineligible and it silently uses the
+bytecode paths (best-effort at build time; decode/translate Err or
+panic also falls back).
+
+Execution precedence is now: parallel > vec2 > IR > scalar bytecode
+JIT > VM, with `BRIAN_RUST_NO_IR=1` as kill switch. IR entry points
+live in one shared thread-local `JITModule` that is never freed
+(unique function names, `finalize_definitions` per compile), so
+`Program` stores raw addresses. Bytecode (VM + JIT) stays as fallback
+indefinitely — for debugging and for the coverage the IR builder
+declines — and is only demoted once the IR path is proven across the
+validation set below plus broader soak (vec2-from-IR is the remaining
+structural gap: the IR emitter is scalar-only today, vec2 still comes
+from the bytecode translator).
+
+Validation: 26/26 parity tests pass with IR on and with
+`BRIAN_RUST_NO_IR=1` (bytecode fallback intact). New committed tests
+pin Hodgkin-Huxley (50 neurons), a recurrent network (200 neurons,
+~1200 fixed synapses) and small-N (1/2/3/5/17) bit-exact vs strict
+Cython; a probe over these models compiled IR 70/70 times with zero
+bails. Benchmarks vs the bytecode JIT are neutral, as expected (same
+Cranelift backend; IR only removes stack-translation work at compile
+time): neuron steady 0.199s vs 0.200s IR-off (N=10k x 200ms), large-N
+0.158s vs 0.162s, synapses 0.159s (unchanged); fresh-process wall
+0.12s vs Cython 2.69s. Finding worth remembering: Brian2's
+`connect()` RNG state is not reproducible across sequential
+in-process builds (numpy-vs-Cython mismatches identically), so
+parity tests must use explicit edge lists.
+
 ## Build and run
 
 ```sh
@@ -361,7 +402,7 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(19 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
-RK4/exponential-Euler, TimedArray, subgroup and synapse cases; ULP agreement vs
-default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
+(26 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
+RK4/exponential-Euler, TimedArray, subgroup, synapse, Hodgkin-Huxley, recurrent
+and small-N cases; ULP agreement vs default Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`,
 `python dev/bench_synapses.py`.

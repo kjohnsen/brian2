@@ -237,13 +237,19 @@ def _contains_rand_call(node):
 
 class _BuiltProgram:
     def __init__(self, scalar_prog, vector_prog, slots, slot_by_name,
-                 columnar_prog=None, temp_types=None):
+                 columnar_prog=None, temp_types=None,
+                 ir_scalar_prog=None, ir_vector_prog=None):
         self.scalar_prog = scalar_prog
         self.vector_prog = vector_prog
         self.columnar_prog = columnar_prog
         self.temp_types = temp_types
         self.slots = slots
         self.slot_by_name = slot_by_name
+        # Typed-IR statement lists for the direct SSA emitter (AST->SSA
+        # path); None when the program is not IR-representable, in
+        # which case execution uses the bytecode paths unchanged.
+        self.ir_scalar_prog = ir_scalar_prog
+        self.ir_vector_prog = ir_vector_prog
 
 
 class _Builder:
@@ -709,6 +715,146 @@ class _Builder:
                 i += 1
         return out
 
+    # -- typed-IR emission (AST->SSA path) ---------------------------------
+    def compile_expr_ir(self, node, scalar_mode, conditional=False):
+        """Expression tree for the SSA emitter, mirroring compile_expr's
+        validation. Raises _Unsupported where the IR cannot represent
+        the node with identical semantics (rand() short-circuit
+        positions, subscripts, unknown calls)."""
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return ("const", "b", node.value)
+            if isinstance(node.value, int):
+                return ("const", "i", node.value)
+            if isinstance(node.value, float):
+                return ("const", "f", node.value)
+            raise _Unsupported(f"unsupported constant {node.value!r}")
+        if isinstance(node, ast.Name):
+            if node.id == "i" and node.id not in self.slot_by_name:
+                if scalar_mode:
+                    raise _Unsupported("index i in scalar statement")
+                return ("load_index",)
+            return ("load", self._read_slot(node.id, scalar_mode))
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
+            return (
+                "binop",
+                _BINOPS[type(node.op)],
+                self.compile_expr_ir(node.left, scalar_mode, conditional),
+                self.compile_expr_ir(node.right, scalar_mode, conditional),
+            )
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.USub):
+                return ("neg", self.compile_expr_ir(node.operand, scalar_mode, conditional))
+            if isinstance(node.op, ast.Not):
+                return ("not", self.compile_expr_ir(node.operand, scalar_mode, conditional))
+            if isinstance(node.op, ast.UAdd):
+                return self.compile_expr_ir(node.operand, scalar_mode, conditional)
+            raise _Unsupported(f"unsupported unary op {type(node.op)}")
+        if isinstance(node, ast.BoolOp):
+            if any(_contains_rand_call(v) for v in node.values[1:]):
+                raise _Unsupported("rand() under short-circuit in IR")
+            op = "band" if isinstance(node.op, ast.And) else "bor"
+            return (
+                op,
+                [
+                    self.compile_expr_ir(
+                        v, scalar_mode, conditional or i > 0
+                    )
+                    for i, v in enumerate(node.values)
+                ],
+            )
+        if isinstance(node, ast.Compare):
+            if any(type(op) not in _CMPOPS for op in node.ops):
+                raise _Unsupported("unsupported comparison op in IR")
+            operands = [node.left, *node.comparators]
+            if len(node.ops) == 1:
+                return (
+                    "cmp",
+                    _CMPOPS[type(node.ops[0])],
+                    self.compile_expr_ir(operands[0], scalar_mode, conditional),
+                    self.compile_expr_ir(operands[1], scalar_mode, conditional),
+                )
+            if any(_contains_rand_call(c) for c in node.comparators[1:]):
+                raise _Unsupported("rand() in chained compare in IR")
+            parts = [
+                (
+                    "cmp",
+                    _CMPOPS[type(op)],
+                    self.compile_expr_ir(
+                        operands[idx], scalar_mode, conditional or idx > 0
+                    ),
+                    self.compile_expr_ir(
+                        operands[idx + 1], scalar_mode, conditional or idx > 0
+                    ),
+                )
+                for idx, op in enumerate(node.ops)
+            ]
+            return ("band", parts)
+        if isinstance(node, ast.IfExp):
+            if _contains_rand_call(node.body) or _contains_rand_call(node.orelse):
+                raise _Unsupported("rand() in ifexp branch in IR")
+            return (
+                "select",
+                self.compile_expr_ir(node.test, scalar_mode, conditional),
+                self.compile_expr_ir(node.body, scalar_mode, True),
+                self.compile_expr_ir(node.orelse, scalar_mode, True),
+            )
+        if isinstance(node, ast.Call):
+            return self._ir_call(node, scalar_mode, conditional)
+        raise _Unsupported(f"unsupported IR expression {type(node).__name__}")
+
+    def _ir_call(self, node, scalar_mode, conditional):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise _Unsupported("unsupported call")
+        name = node.func.id
+        var = self.variables.get(name)
+        expected = None
+        if name in _MATH1 or name in ("int", "ceil", "floor"):
+            expected = 1
+        elif name == "clip":
+            expected = 3
+        elif name == "timestep":
+            expected = 2
+        elif name in ("rand", "randn"):
+            expected = 0
+        elif var is not None and _is_timedarray(var):
+            expected = var.values.ndim
+            if len(node.args) != expected:
+                raise _Unsupported("TimedArray called with wrong number of arguments")
+            return (
+                "call_ta",
+                self._timedarray_slot(name, var),
+                [self.compile_expr_ir(a, scalar_mode, conditional) for a in node.args],
+            )
+        if expected is None or len(node.args) != expected:
+            raise _Unsupported(f"unsupported function {name}")
+        return (
+            "call",
+            _FUNC_IDS[name],
+            [self.compile_expr_ir(a, scalar_mode, conditional) for a in node.args],
+        )
+
+    def compile_statements_ir(self, statements, scalar_mode):
+        statements = self._fuse_temp_roundtrip(statements)
+        out = []
+        for stmt in statements:
+            code = str(stmt.expr)
+            try:
+                tree = ast.parse(code.strip(), mode="eval")
+            except SyntaxError as ex:
+                raise _Unsupported(f"unparseable expression {code!r}") from ex
+            if self.conditional_write.get(stmt.var) is not None:
+                raise _Unsupported("conditional write in IR")
+            slot_id = self._write_slot(stmt.var, scalar_mode)
+            expr = self.compile_expr_ir(tree.body, scalar_mode)
+            if stmt.op in (":=", "="):
+                out.append(("assign", slot_id, expr))
+            elif stmt.op in ("+=", "-=", "*=", "/=", "**=", "%="):
+                out.append(("storeop", slot_id, stmt.op[:-1], expr))
+            else:
+                raise _Unsupported(f"unsupported statement op {stmt.op}")
+        return out
+
     # -- statement compilation ---------------------------------------------
     def compile_statements(self, statements, scalar_mode, columnar=False):
         statements = self._fuse_temp_roundtrip(statements)
@@ -779,6 +925,25 @@ def _build_program(captured, variables, variable_indices, owner, device):
     builder = _Builder(variables, variable_indices, conditional_write, owner, device)
     scalar_prog = builder.compile_statements(scalar_code.get(None) or [], True)
     vector_prog = builder.compile_statements(vector_code.get(None) or [], False)
+    # Dual emission: typed IR for the direct SSA emitter, sharing the
+    # builder's slot table. Best-effort: any failure leaves the
+    # bytecode paths (VM/scalar JIT/vec2) as they were.
+    ir_scalar_prog = ir_vector_prog = None
+    try:
+        ir_scalar_prog = builder.compile_statements_ir(
+            scalar_code.get(None) or [], True
+        )
+        ir_vector_prog = builder.compile_statements_ir(
+            vector_code.get(None) or [], False
+        )
+    except _Unsupported:
+        ir_scalar_prog = ir_vector_prog = None
+    except Exception:
+        if os.environ.get("BRIAN_RUST_JIT_DEBUG"):
+            import traceback
+
+            traceback.print_exc()
+        ir_scalar_prog = ir_vector_prog = None
     # The former columnar (whole-array) translation is gone: the Cranelift
     # JIT covers these programs, and the scalar VM is the fallback. The
     # columnar=True paths in compile_expr are retained but unused.
@@ -791,6 +956,8 @@ def _build_program(captured, variables, variable_indices, owner, device):
         dict(builder.slot_by_name),
         columnar_prog,
         builder.temp_types_list(),
+        ir_scalar_prog,
+        ir_vector_prog,
     )
 
 
@@ -928,6 +1095,8 @@ class RustCodeObject(CodeObject):
             # Vec2 currently pays off for stateupdate loops; the
             # threshold template's scalarized compares do not.
             self.template_name == "stateupdate",
+            built.ir_scalar_prog,
+            built.ir_vector_prog,
         )
         # For the synapses template the spike queue object is stored
         # directly in the variables dict (Variables.add_object).

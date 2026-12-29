@@ -316,6 +316,11 @@ struct Program {
     // Optional F64X2/I64X2 vectorized version of the vector program
     // (range domains only); see compile_jit_program's `vec2` mode.
     jit_vector2: Option<JitCompiled>,
+    // Typed-IR (SSA) entry points from the shared thread-local
+    // JITModule (never freed), when the Python builder dual-emitted
+    // IR and translation succeeded.
+    ir_scalar: Option<usize>,
+    ir_vector: Option<usize>,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
@@ -524,6 +529,486 @@ fn decode_slots(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Slot>> {
     Ok(out)
 }
 
+// ---------- Typed SSA IR (milestone 4) ----------
+//
+// The Python builder dual-emits this tree IR alongside the bytecode
+// (sharing one slot table); this section decodes it and translates it
+// straight to Cranelift SSA on top of the same Translator helpers the
+// bytecode translator uses. Any decode/translation failure simply
+// leaves the bytecode paths in charge. Compiled functions live in one
+// shared thread-local JITModule that is never freed, so the raw entry
+// points stay valid for the life of the process.
+
+#[derive(Clone, Debug)]
+enum IrExpr {
+    ConstF(f64),
+    ConstI(i64),
+    ConstB(bool),
+    Load(usize),
+    LoadIndex,
+    BinOp { op: Arith, a: Box<IrExpr>, b: Box<IrExpr> },
+    Cmp { op: Cmp, a: Box<IrExpr>, b: Box<IrExpr> },
+    Band(Vec<IrExpr>),
+    Bor(Vec<IrExpr>),
+    Select { c: Box<IrExpr>, a: Box<IrExpr>, b: Box<IrExpr> },
+    Neg(Box<IrExpr>),
+    Not(Box<IrExpr>),
+    Call { func: u8, args: Vec<IrExpr> },
+    CallTa { slot: usize, args: Vec<IrExpr> },
+}
+
+#[derive(Clone, Debug)]
+enum IrStmt {
+    Assign { slot: usize, value: IrExpr },
+    StoreOp { slot: usize, op: Arith, value: IrExpr },
+}
+
+fn ir_arith(s: &str) -> Option<Arith> {
+    Some(match s {
+        "add" | "+" => Arith::Add,
+        "sub" | "-" => Arith::Sub,
+        "mul" | "*" => Arith::Mul,
+        "div" | "/" => Arith::Div,
+        "pow" | "**" => Arith::Pow,
+        "mod" | "%" => Arith::Mod,
+        _ => return None,
+    })
+}
+
+fn ir_cmp_op(s: &str) -> Option<Cmp> {
+    Some(match s {
+        "lt" | "<" => Cmp::Lt,
+        "le" | "<=" => Cmp::Le,
+        "gt" | ">" => Cmp::Gt,
+        "ge" | ">=" => Cmp::Ge,
+        "eq" | "==" => Cmp::Eq,
+        "ne" | "!=" => Cmp::Ne,
+        _ => return None,
+    })
+}
+
+fn decode_ir_expr(obj: &Bound<'_, PyAny>) -> Option<IrExpr> {
+    let t = obj.cast::<PyTuple>().ok()?;
+    let tag: String = t.get_item(0).ok()?.extract().ok()?;
+    let item = |i: usize| t.get_item(i).ok();
+    match tag.as_str() {
+        "const" => {
+            let kind: String = item(1)?.extract().ok()?;
+            match kind.as_str() {
+                "f" => Some(IrExpr::ConstF(item(2)?.extract().ok()?)),
+                "i" => Some(IrExpr::ConstI(item(2)?.extract().ok()?)),
+                "b" => Some(IrExpr::ConstB(item(2)?.extract().ok()?)),
+                _ => None,
+            }
+        }
+        "load" => Some(IrExpr::Load(item(1)?.extract().ok()?)),
+        "load_index" => Some(IrExpr::LoadIndex),
+        "neg" => Some(IrExpr::Neg(Box::new(decode_ir_expr(&item(1)?)?))),
+        "not" => Some(IrExpr::Not(Box::new(decode_ir_expr(&item(1)?)?))),
+        "binop" => Some(IrExpr::BinOp {
+            op: ir_arith(&item(1)?.extract::<String>().ok()?)?,
+            a: Box::new(decode_ir_expr(&item(2)?)?),
+            b: Box::new(decode_ir_expr(&item(3)?)?),
+        }),
+        "cmp" => Some(IrExpr::Cmp {
+            op: ir_cmp_op(&item(1)?.extract::<String>().ok()?)?,
+            a: Box::new(decode_ir_expr(&item(2)?)?),
+            b: Box::new(decode_ir_expr(&item(3)?)?),
+        }),
+        "band" | "bor" => {
+            let list: Vec<Bound<'_, PyAny>> = item(1)?.extract().ok()?;
+            if list.is_empty() {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(list.len());
+            for v in &list {
+                vals.push(decode_ir_expr(v)?);
+            }
+            Some(if tag == "band" {
+                IrExpr::Band(vals)
+            } else {
+                IrExpr::Bor(vals)
+            })
+        }
+        "select" => Some(IrExpr::Select {
+            c: Box::new(decode_ir_expr(&item(1)?)?),
+            a: Box::new(decode_ir_expr(&item(2)?)?),
+            b: Box::new(decode_ir_expr(&item(3)?)?),
+        }),
+        "call" => {
+            let list: Vec<Bound<'_, PyAny>> = item(2)?.extract().ok()?;
+            let mut args = Vec::with_capacity(list.len());
+            for a in &list {
+                args.push(decode_ir_expr(a)?);
+            }
+            Some(IrExpr::Call {
+                func: u8::try_from(item(1)?.extract::<i32>().ok()?).ok()?,
+                args,
+            })
+        }
+        "call_ta" => {
+            let list: Vec<Bound<'_, PyAny>> = item(2)?.extract().ok()?;
+            let mut args = Vec::with_capacity(list.len());
+            for a in &list {
+                args.push(decode_ir_expr(a)?);
+            }
+            Some(IrExpr::CallTa {
+                slot: item(1)?.extract().ok()?,
+                args,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_ir_program(obj: &Bound<'_, PyAny>) -> Option<Vec<IrStmt>> {
+    if obj.is_none() {
+        return None;
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj.extract().ok()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let t = item.cast::<PyTuple>().ok()?;
+        let tag: String = t.get_item(0).ok()?.extract().ok()?;
+        match tag.as_str() {
+            "assign" => out.push(IrStmt::Assign {
+                slot: t.get_item(1).ok()?.extract().ok()?,
+                value: decode_ir_expr(&t.get_item(2).ok()?)?,
+            }),
+            "storeop" => out.push(IrStmt::StoreOp {
+                slot: t.get_item(1).ok()?.extract().ok()?,
+                op: ir_arith(&t.get_item(2).ok()?.extract::<String>().ok()?)?,
+                value: decode_ir_expr(&t.get_item(3).ok()?)?,
+            }),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn ir_enabled() -> bool {
+    // Kill switch mirroring BRIAN_RUST_NO_SPAN / BRIAN_RUST_NO_VEC2:
+    // with it set, execution uses the bytecode JIT/VM paths only.
+    std::env::var_os("BRIAN_RUST_NO_IR").is_none()
+}
+
+static IR_FN_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static IR_MODULE: std::cell::RefCell<Option<JITModule>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_ir_module<R>(
+    f: impl FnOnce(&mut JITModule) -> Result<R, String>,
+) -> Result<R, String> {
+    IR_MODULE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(make_jit_module()?);
+        }
+        f(guard.as_mut().unwrap())
+    })
+}
+
+// Band/Bor operands: integer/bool values pass through raw (mirroring
+// the bytecode Band/Bor lowering); float operands are normalized to
+// 0/1, matching C semantics for `&&`/`||`.
+fn ir_bool_operand(tr: &mut Translator, v: (IrValue, Ty)) -> (IrValue, Ty) {
+    if v.1 == Ty::F {
+        let z = tr.fconst(0.0);
+        let c = tr.bcx.ins().fcmp(FloatCC::NotEqual, v.0, z);
+        (tr.bcx.ins().uextend(ctypes::I64, c), Ty::B)
+    } else {
+        v
+    }
+}
+
+fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String> {
+    Ok(match e {
+        IrExpr::ConstF(x) => (tr.fconst(*x), Ty::F),
+        IrExpr::ConstI(v) => (tr.viconst(*v), Ty::I),
+        IrExpr::ConstB(b) => (tr.viconst(if *b { 1 } else { 0 }), Ty::B),
+        IrExpr::Load(slot) => tr.load_slot(*slot)?,
+        IrExpr::LoadIndex => (tr.domain_value()?, Ty::I),
+        IrExpr::BinOp { op, a, b } => {
+            let av = emit_ir_expr(tr, a)?;
+            let bv = emit_ir_expr(tr, b)?;
+            tr.binop_ir(*op, av, bv)?
+        }
+        IrExpr::Cmp { op, a, b } => {
+            let av = emit_ir_expr(tr, a)?;
+            let bv = emit_ir_expr(tr, b)?;
+            tr.cmp_ir(*op, av, bv)
+        }
+        IrExpr::Band(vals) => {
+            let mut acc: Option<(IrValue, Ty)> = None;
+            for v in vals {
+                let ev = emit_ir_expr(tr, v)?;
+                let x = ir_bool_operand(tr, ev);
+                acc = Some(match acc {
+                    None => x,
+                    Some(a) => (tr.bcx.ins().band(a.0, x.0), Ty::B),
+                });
+            }
+            acc.ok_or("empty IR band")?
+        }
+        IrExpr::Bor(vals) => {
+            let mut acc: Option<(IrValue, Ty)> = None;
+            for v in vals {
+                let ev = emit_ir_expr(tr, v)?;
+                let x = ir_bool_operand(tr, ev);
+                acc = Some(match acc {
+                    None => x,
+                    Some(a) => (tr.bcx.ins().bor(a.0, x.0), Ty::B),
+                });
+            }
+            acc.ok_or("empty IR bor")?
+        }
+        IrExpr::Select { c, a, b } => {
+            let cv = emit_ir_expr(tr, c)?;
+            let av = emit_ir_expr(tr, a)?;
+            let bv = emit_ir_expr(tr, b)?;
+            tr.select_ir(cv, av, bv)?
+        }
+        IrExpr::Neg(x) => {
+            let v = emit_ir_expr(tr, x)?;
+            tr.neg_ir(v)
+        }
+        IrExpr::Not(x) => {
+            let v = emit_ir_expr(tr, x)?;
+            tr.not_ir(v)?
+        }
+        IrExpr::Call { func, args } => {
+            let mut vs = Vec::with_capacity(args.len());
+            for a in args {
+                vs.push(emit_ir_expr(tr, a)?);
+            }
+            tr.call_ir(*func, vs)?
+        }
+        IrExpr::CallTa { slot, args } => {
+            let mut vs = Vec::with_capacity(args.len());
+            for a in args {
+                vs.push(emit_ir_expr(tr, a)?);
+            }
+            tr.call_ta_ir(*slot, vs)?
+        }
+    })
+}
+
+fn emit_ir_stmt(tr: &mut Translator, stmt: &IrStmt) -> Result<(), String> {
+    match stmt {
+        IrStmt::Assign { slot, value } => {
+            let v = emit_ir_expr(tr, value)?;
+            tr.store_slot(*slot, v)
+        }
+        IrStmt::StoreOp { slot, op, value } => {
+            let cur = tr.load_slot(*slot)?;
+            let v = emit_ir_expr(tr, value)?;
+            let r = tr.binop_ir(*op, cur, v)?;
+            tr.store_slot(*slot, r)
+        }
+    }
+}
+
+fn compile_ir_program(
+    stmts: &[IrStmt],
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    spec: DomainSpec,
+    mat_dtypes: &[Option<DType>],
+) -> Result<usize, String> {
+    with_ir_module(|module| {
+        let n = IR_FN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("brian_ir_{n}");
+        let mut sig = module.make_signature();
+        for _ in 0..8 {
+            sig.params.push(AbiParam::new(ctypes::I64));
+        }
+        let func_id = module
+            .declare_function(&name, Linkage::Local, &sig)
+            .map_err(|e| format!("{e}"))?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig.clone();
+        ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+        let mut fctx = FunctionBuilderContext::new();
+        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+
+        // Declare imported functions and record their FuncRefs (same
+        // declarations as the bytecode translator).
+        let mut frefs: std::collections::HashMap<String, FuncRef> =
+            std::collections::HashMap::new();
+        let decl1 = |module: &mut JITModule,
+                     bcx: &mut FunctionBuilder,
+                     name: &str,
+                     frefs: &mut std::collections::HashMap<String, FuncRef>|
+         -> Result<(), String> {
+            let s = Signature {
+                params: vec![AbiParam::new(ctypes::F64)],
+                returns: vec![AbiParam::new(ctypes::F64)],
+                call_conv: sig.call_conv,
+            };
+            let id = module
+                .declare_function(name, Linkage::Import, &s)
+                .map_err(|e| format!("{e}"))?;
+            let fr = module.declare_func_in_func(id, &mut bcx.func);
+            frefs.insert(name.to_string(), fr);
+            Ok(())
+        };
+        for name in MATH1_NAMES {
+            if name != "sqrt" {
+                decl1(module, &mut bcx, name, &mut frefs)?;
+            }
+        }
+        {
+            let s = Signature {
+                params: vec![AbiParam::new(ctypes::F64), AbiParam::new(ctypes::F64)],
+                returns: vec![AbiParam::new(ctypes::F64)],
+                call_conv: sig.call_conv,
+            };
+            let id = module
+                .declare_function("pow", Linkage::Import, &s)
+                .map_err(|e| format!("{e}"))?;
+            let fr = module.declare_func_in_func(id, &mut bcx.func);
+            frefs.insert("pow".to_string(), fr);
+        }
+        {
+            let s = Signature {
+                params: vec![AbiParam::new(ctypes::I64), AbiParam::new(ctypes::I64)],
+                returns: vec![AbiParam::new(ctypes::F64)],
+                call_conv: sig.call_conv,
+            };
+            let id = module
+                .declare_function("brian_rand_draw", Linkage::Import, &s)
+                .map_err(|e| format!("{e}"))?;
+            let fr = module.declare_func_in_func(id, &mut bcx.func);
+            frefs.insert("brian_rand_draw".to_string(), fr);
+        }
+
+        // Blocks: entry (loads slot pointers once) -> header (loop
+        // test) -> body (statement SSA) -> header; exit on completion.
+        let entry_block = bcx.create_block();
+        let header = bcx.create_block();
+        bcx.append_block_param(header, ctypes::I64);
+        let exit_block = bcx.create_block();
+        let body_block = bcx.create_block();
+        bcx.append_block_param(body_block, ctypes::I64);
+        bcx.append_block_params_for_function_params(entry_block);
+        let params: Vec<IrValue> = bcx.block_params(entry_block).to_vec();
+        let mut tr = Translator {
+            bcx,
+            slots,
+            spec,
+            vec2: false,
+            frefs: &frefs,
+            mat_dtypes,
+            p_len: params[0],
+            p_slot_ptrs: params[1],
+            p_ftemps: params[2],
+            p_itemps: params[3],
+            p_domain: params[4],
+            p_rand: params[5],
+            p_mat_ptrs: params[6],
+            p_offset: params[7],
+            slot_ptr_vals: Vec::new(),
+            pos: params[1],
+            stack: Vec::new(),
+            temp_tys: temp_types.to_vec(),
+        };
+
+        tr.bcx.switch_to_block(entry_block);
+        {
+            let base = tr.p_slot_ptrs;
+            let mut loaded = Vec::with_capacity(slots.len());
+            for slot in 0..slots.len() {
+                loaded.push(
+                    tr.bcx
+                        .ins()
+                        .load(ctypes::I64, MemFlags::new(), base, (slot * 8) as i32),
+                );
+            }
+            tr.slot_ptr_vals = loaded;
+        }
+        let zero = tr.iconst(0);
+        tr.bcx.ins().jump(header, &[BlockArg::Value(zero)]);
+        tr.bcx.switch_to_block(header);
+        let hpos = tr.bcx.block_params(header)[0];
+        let plen = params[0];
+        let ge = tr.bcx.ins().icmp(IntCC::SignedGreaterThanOrEqual, hpos, plen);
+        tr.bcx
+            .ins()
+            .brif(ge, exit_block, &[], body_block, &[BlockArg::Value(hpos)]);
+        tr.bcx.switch_to_block(exit_block);
+        tr.bcx.ins().return_(&[]);
+
+        tr.bcx.switch_to_block(body_block);
+        tr.pos = tr.bcx.block_params(body_block)[0];
+        for stmt in stmts {
+            emit_ir_stmt(&mut tr, stmt)?;
+        }
+        let one = tr.iconst(1);
+        let nxt = tr.bcx.ins().iadd(tr.pos, one);
+        tr.bcx.ins().jump(header, &[BlockArg::Value(nxt)]);
+        tr.bcx.seal_all_blocks();
+        let Translator { bcx, .. } = tr;
+        bcx.finalize();
+        if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+            cranelift::verify_function(
+                &ctx.func,
+                &cranelift::settings::Flags::new(cranelift::settings::builder()),
+            )
+            .map_err(|e| format!("verify: {e}"))?;
+        }
+        module
+            .define_function(func_id, &mut ctx)
+            .map_err(|e| format!("{e}"))?;
+        module.clear_context(&mut ctx);
+        module
+            .finalize_definitions()
+            .map_err(|e| format!("{e}"))?;
+        Ok(module.get_finalized_function(func_id) as *const u8 as usize)
+    })
+}
+
+fn compile_ir_maybe(
+    obj: Option<&Bound<'_, PyAny>>,
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    spec: DomainSpec,
+    mat_dtypes: &[Option<DType>],
+    enabled: bool,
+    debug: bool,
+    label: &str,
+) -> Option<usize> {
+    if !enabled {
+        return None;
+    }
+    let obj = obj?;
+    let stmts = decode_ir_program(obj)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_ir_program(&stmts, slots, temp_types, spec, mat_dtypes)
+    })) {
+        Ok(Ok(addr)) => {
+            if debug {
+                eprintln!("brian2-rustrt: IR JIT compiled ({label})");
+            }
+            Some(addr)
+        }
+        Ok(Err(e)) => {
+            if debug {
+                eprintln!("brian2-rustrt: IR JIT ({label}) bailed: {e}");
+            }
+            None
+        }
+        Err(_) => {
+            if debug {
+                eprintln!("brian2-rustrt: IR JIT ({label}) panicked, falling back");
+            }
+            None
+        }
+    }
+}
+
 #[pyfunction]
 fn compile_program(
     scalar_prog: &Bound<'_, PyAny>,
@@ -537,6 +1022,8 @@ fn compile_program(
     randn_buffer: &Bound<'_, PyAny>,
     randn_buffer_index: &Bound<'_, PyAny>,
     vec2_ok: bool,
+    ir_scalar_prog: Option<&Bound<'_, PyAny>>,
+    ir_vector_prog: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Program> {
     let (rand_ptr, dt1, size) = array_ptr(rand_buffer)?;
     let (rand_idx, dt2, _) = array_ptr(rand_buffer_index)?;
@@ -662,6 +1149,29 @@ fn compile_program(
     let vector_parallel_ok = jit_vector.is_some()
         && spec_v == DomainSpec::Range
         && prog_parallel_ok(&vector_prog_v, &slots_v);
+    // Typed-IR entry points (milestone 4). Best-effort: any failure
+    // leaves the bytecode JIT/VM paths in charge.
+    let ir_enabled_now = jit_ok && ir_enabled();
+    let ir_scalar = compile_ir_maybe(
+        ir_scalar_prog,
+        &slots_v,
+        &temp_types_v,
+        spec_v,
+        &mat_dtypes_v,
+        ir_enabled_now,
+        jit_debug,
+        "scalar",
+    );
+    let ir_vector = compile_ir_maybe(
+        ir_vector_prog,
+        &slots_v,
+        &temp_types_v,
+        spec_v,
+        &mat_dtypes_v,
+        ir_enabled_now,
+        jit_debug,
+        "vector",
+    );
     Ok(Program {
         scalar_prog: scalar_prog_v,
         vector_prog: vector_prog_v,
@@ -685,6 +1195,8 @@ fn compile_program(
         jit_scalar,
         jit_vector,
         jit_vector2,
+        ir_scalar,
+        ir_vector,
         vector_parallel_ok,
     })
 }
@@ -1436,6 +1948,14 @@ impl Program {
             && self.jit_vector2.is_some()
             && state.domain_is_range
             && n_dom >= 2;
+        // Typed-IR path sits below parallel/vec2 but above the
+        // bytecode JIT: same scalar/vector phase structure, IR entry
+        // points when available, bytecode JIT/VM for any missing phase.
+        let use_ir = !parallel_will_run
+            && !use_vec2
+            && mat_ok
+            && ir_enabled()
+            && (self.ir_scalar.is_some() || self.ir_vector.is_some());
         if use_vec2 {
             // Vec2 path: scalar phase via the VM (once per execute),
             // synced into both temp layouts; the vectorized kernel
@@ -1474,6 +1994,50 @@ impl Program {
                     draw_error_check()?;
                 } else {
                     state.pos = n_dom - 1;
+                    self.run_prog(&self.vector_prog, &mut state, py, false)?;
+                }
+            }
+        } else if use_ir {
+            if let Some(addr) = self.ir_scalar {
+                call_jit_addr(
+                    addr,
+                    rand_state,
+                    1,
+                    0,
+                    &slot_ptrs,
+                    &mut ftemps,
+                    &mut itemps,
+                    domain_ptr,
+                    &mat_ptrs,
+                );
+                draw_error_check()?;
+            } else {
+                self.run_prog(&self.scalar_prog, &mut state, py, true)?;
+            }
+            if let Some(addr) = self.ir_vector {
+                if self.ir_scalar.is_none() {
+                    self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
+                }
+                let n = state.domain.len();
+                call_jit_addr(
+                    addr,
+                    rand_state,
+                    n as i64,
+                    0,
+                    &slot_ptrs,
+                    &mut ftemps,
+                    &mut itemps,
+                    domain_ptr,
+                    &mat_ptrs,
+                );
+                draw_error_check()?;
+            } else {
+                if self.ir_scalar.is_some() {
+                    self.sync_buffers_to_state(&ftemps, &itemps, &mut state);
+                }
+                let n = state.domain.len();
+                for pos in 0..n {
+                    state.pos = pos;
                     self.run_prog(&self.vector_prog, &mut state, py, false)?;
                 }
             }
@@ -2790,6 +3354,41 @@ impl<'a, 'b> Translator<'a, 'b> {
         }
     }
 
+    fn neg_ir(&mut self, v: (IrValue, Ty)) -> (IrValue, Ty) {
+        match v.1 {
+            Ty::F => (self.bcx.ins().fneg(v.0), Ty::F),
+            _ => {
+                let z = self.zero_i();
+                (self.bcx.ins().isub(z, v.0), Ty::I)
+            }
+        }
+    }
+
+    fn not_ir(&mut self, v: (IrValue, Ty)) -> Result<(IrValue, Ty), String> {
+        if self.vec2 {
+            Ok(match v.1 {
+                Ty::B => {
+                    let n = self.bcx.ins().bnot(v.0);
+                    let one = self.viconst(1);
+                    (self.bcx.ins().band(n, one), Ty::B)
+                }
+                Ty::I => {
+                    let z = self.viconst(0);
+                    let c = self.bcx.ins().icmp(IntCC::Equal, v.0, z);
+                    let one = self.viconst(1);
+                    (self.bcx.ins().band(c, one), Ty::B)
+                }
+                Ty::F => return Err("vec2 not float".into()),
+            })
+        } else {
+            let c8 = self.to_bool_i8(v);
+            let z = self.iconst8(0);
+            let inv = self.bcx.ins().icmp(IntCC::Equal, c8, z);
+            let r = self.bcx.ins().uextend(ctypes::I64, inv);
+            Ok((r, Ty::B))
+        }
+    }
+
     fn binop_ir(
         &mut self,
         op: Arith,
@@ -3111,15 +3710,7 @@ fn reg_fn2(b: &mut JITBuilder, name: &str, f: unsafe extern "C" fn(f64, f64) -> 
     b.symbol(name, f as usize as *const u8);
 }
 
-fn compile_jit_program(
-    prog: &[Instr],
-    slots: &[Slot],
-    temp_types: &[Option<Ty>],
-    spec: DomainSpec,
-    mat_dtypes: &[Option<DType>],
-    vec2: bool,
-) -> Result<JitCompiled, String> {
-    let entries = simulate(prog, slots, temp_types)?;
+fn make_jit_module() -> Result<JITModule, String> {
     let mut flag_builder = cranelift::settings::builder();
     flag_builder
         .set("use_colocated_libcalls", "false")
@@ -3158,7 +3749,19 @@ fn compile_jit_program(
         let f: unsafe extern "C" fn(*mut RandState, i64) -> f64 = brian_rand_draw;
         builder.symbol("brian_rand_draw", f as usize as *const u8);
     }
-    let mut module = JITModule::new(builder);
+    Ok(JITModule::new(builder))
+}
+
+fn compile_jit_program(
+    prog: &[Instr],
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    spec: DomainSpec,
+    mat_dtypes: &[Option<DType>],
+    vec2: bool,
+) -> Result<JitCompiled, String> {
+    let entries = simulate(prog, slots, temp_types)?;
+    let mut module = make_jit_module()?;
 
     let mut sig = module.make_signature();
     for _ in 0..8 {
@@ -3449,44 +4052,13 @@ fn compile_jit_program(
                 }
                 Instr::Neg => {
                     let v = popv!();
-                    let r = match v.1 {
-                        Ty::F => {
-                            let nv = tr.bcx.ins().fneg(v.0);
-                            (nv, Ty::F)
-                        }
-                        _ => {
-                            let z = tr.zero_i();
-                            let nv = tr.bcx.ins().isub(z, v.0);
-                            (nv, Ty::I)
-                        }
-                    };
+                    let r = tr.neg_ir(v);
                     tr.stack.push(r);
                     cur += 1;
                 }
                 Instr::Not => {
                     let v = popv!();
-                    let r = if tr.vec2 {
-                        match v.1 {
-                            Ty::B => {
-                                let n = tr.bcx.ins().bnot(v.0);
-                                let one = tr.viconst(1);
-                                (tr.bcx.ins().band(n, one), Ty::B)
-                            }
-                            Ty::I => {
-                                let z = tr.viconst(0);
-                                let c = tr.bcx.ins().icmp(IntCC::Equal, v.0, z);
-                                let one = tr.viconst(1);
-                                (tr.bcx.ins().band(c, one), Ty::B)
-                            }
-                            Ty::F => return Err("vec2 not float".into()),
-                        }
-                    } else {
-                        let c8 = tr.to_bool_i8(v);
-                        let z = tr.iconst8(0);
-                        let inv = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
-                        let r = tr.bcx.ins().uextend(ctypes::I64, inv);
-                        (r, Ty::B)
-                    };
+                    let r = tr.not_ir(v)?;
                     tr.stack.push(r);
                     cur += 1;
                 }
@@ -3562,7 +4134,11 @@ fn compile_jit_program(
     let Translator { bcx, .. } = tr;
     bcx.finalize();
     if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
-        cranelift::verify_function(&ctx.func, &flags).map_err(|e| format!("verify: {e}"))?;
+        cranelift::verify_function(
+            &ctx.func,
+            &cranelift::settings::Flags::new(cranelift::settings::builder()),
+        )
+        .map_err(|e| format!("verify: {e}"))?;
     }
     module
         .define_function(func_id, &mut ctx)

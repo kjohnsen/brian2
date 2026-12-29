@@ -535,3 +535,116 @@ def test_synapses_unsupported_function_falls_back_to_numpy():
     assert np.array_equal(ri, ni)
     assert np.array_equal(rt, nt)
     assert np.array_equal(rv, nv)
+
+
+# -- Milestone 4 (AST->SSA IR) validation models -----------------------------
+# These exercise the typed-IR path (which is preferred over the bytecode
+# JIT when it compiles); they must agree bit-exactly with strict Cython
+# just like the bytecode path does.
+
+
+def _hh_model(target_name, strict=False):
+    with target(target_name, strict=strict):
+        Cm = 1 * b2.uF / b2.cm**2
+        gl = 0.3 * b2.mS / b2.cm**2
+        El, ENa, EK, VT = -54.4 * b2.mV, 50 * b2.mV, -77 * b2.mV, -56.2 * b2.mV
+        eqs = """
+        dv/dt = (I - INa - IK - gl*(v-El))/Cm : volt (unless refractory)
+        INa = gna*m**3*h*(ENa-v) : amp/metre**2
+        IK = gk*n**4*(EK-v) : amp/metre**2
+        I : amp/metre**2
+        gna : siemens/metre**2
+        gk : siemens/metre**2
+        dm/dt = alpha_m*(1-m)-beta_m*m : 1
+        dh/dt = alpha_h*(1-h)-beta_h*h : 1
+        dn/dt = alpha_n*(1-n)-beta_n*n : 1
+        alpha_m = 0.1/mV*(VT-v)/(exp((VT-v)/(9*mV))-1)/ms : Hz
+        beta_m = 4/ms*exp((VT-v)/(18*mV)) : Hz
+        alpha_h = 0.07/ms*exp((VT-v)/(20*mV)) : Hz
+        beta_h = 1/(1+exp((VT-v)/(10*mV)))/ms : Hz
+        alpha_n = 0.01/mV*(VT-v)/(exp((VT-v)/(9*mV))-1)/ms : Hz
+        beta_n = 0.125/ms*exp((VT-v)/(80*mV)) : Hz
+        """
+        G = b2.NeuronGroup(
+            50, eqs, threshold="v>0*mV", reset="v=-65*mV",
+            refractory=2 * ms, method="euler",
+        )
+        G.I = 10 * b2.uA / b2.cm**2
+        G.gna = 120 * b2.mS / b2.cm**2
+        G.gk = 36 * b2.mS / b2.cm**2
+        G.v = -65 * b2.mV
+        G.m, G.h, G.n = 0.05, 0.6, 0.32
+        M = b2.SpikeMonitor(G)
+        S = b2.StateMonitor(G, "v", record=[0, 25])
+        net = b2.Network(G, M, S)
+        net.run(100 * ms)
+        return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+
+@requires_strict_cython
+def test_hodgkin_huxley_bit_exact_vs_strict_cython():
+    ri, rt, rv = _hh_model("rust")
+    ci, ct, cv = _hh_model("cython", strict=True)
+    assert len(ri) > 0  # HH neurons actually spiked
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+def _recurrent_model(target_name, strict=False):
+    with target(target_name, strict=strict):
+        b2.seed(12345)
+        G = b2.NeuronGroup(
+            200, "dv/dt = (-v + 1.2)/(10*ms) : 1",
+            threshold="v>1", reset="v=0", refractory=2 * ms, method="euler",
+        )
+        G.v = np.linspace(0.05, 0.95, 200)
+        S = b2.Synapses(G, G, "weight : 1", on_pre="v_post += weight")
+        # Fixed edge list: Brian2's connect() RNG state is not fully
+        # reproducible across sequential in-process builds, which would
+        # make the two targets build different networks.
+        rs = np.random.RandomState(7)
+        src = rs.randint(0, 200, size=1200)
+        dst = rs.randint(0, 200, size=1200)
+        keep = src != dst
+        S.connect(i=src[keep], j=dst[keep])
+        S.weight = 0.05
+        M = b2.SpikeMonitor(G)
+        SM = b2.StateMonitor(G, "v", record=[0, 77, 199])
+        net = b2.Network(G, S, M, SM)
+        net.run(100 * ms)
+        return np.asarray(M.i), np.asarray(M.t), np.asarray(SM.v)
+
+
+@requires_strict_cython
+def test_recurrent_network_bit_exact_vs_strict_cython():
+    ri, rt, rv = _recurrent_model("rust")
+    ci, ct, cv = _recurrent_model("cython", strict=True)
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 17])
+@requires_strict_cython
+def test_small_n_bit_exact_vs_strict_cython(n):
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                n, "dv/dt = (-v + 2.0)/(10*ms) : 1",
+                threshold="v>1.5", reset="v=0", refractory=5 * ms,
+                method="euler",
+            )
+            G.v = np.linspace(0, 2, n) if n > 1 else np.array([1.9])
+            M = b2.SpikeMonitor(G)
+            S = b2.StateMonitor(G, "v", record=True)
+            net = b2.Network(G, M, S)
+            net.run(50 * ms)
+            return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+    ri, rt, rv = build("rust")
+    ci, ct, cv = build("cython", strict=True)
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
