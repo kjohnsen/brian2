@@ -745,6 +745,63 @@ fn ir_bool_operand(
     }
 }
 
+// Opt-in FMA fusion for Add/Sub with a Mul operand (IR path only,
+// BRIAN_RUST_FMA=1). Returns Ok(None) without emitting anything when
+// the pattern does not match; when it matches, each subexpression is
+// emitted exactly once. Only float computations fuse (any float
+// operand promotes the whole expression, mirroring binop_ir).
+fn emit_ir_fma(
+    tr: &mut Translator,
+    op: Arith,
+    a: &IrExpr,
+    b: &IrExpr,
+) -> Result<Option<(IrValue, Ty)>, String> {
+    // kind: 0 = mul + other, 1 = mul - other, 2 = other + mul, 3 = other - mul
+    let (m1, m2, other, kind) = match (a, b) {
+        (IrExpr::BinOp { op: Arith::Mul, a: m1, b: m2 }, o) => (
+            m1,
+            m2,
+            o,
+            if matches!(op, Arith::Add) { 0 } else { 1 },
+        ),
+        (o, IrExpr::BinOp { op: Arith::Mul, a: m1, b: m2 }) => (
+            m1,
+            m2,
+            o,
+            if matches!(op, Arith::Add) { 2 } else { 3 },
+        ),
+        _ => return Ok(None),
+    };
+    let m1v = emit_ir_expr(tr, m1)?;
+    let m2v = emit_ir_expr(tr, m2)?;
+    let ov = emit_ir_expr(tr, other)?;
+    if m1v.1 != Ty::F && m2v.1 != Ty::F && ov.1 != Ty::F {
+        // Integer arithmetic: unfused path on the emitted values.
+        let mul = tr.binop_ir(Arith::Mul, m1v, m2v)?;
+        let r = match kind {
+            0 | 2 => tr.binop_ir(Arith::Add, mul, ov)?,
+            1 => tr.binop_ir(Arith::Sub, mul, ov)?,
+            _ => tr.binop_ir(Arith::Sub, ov, mul)?,
+        };
+        return Ok(Some(r));
+    }
+    let x = tr.to_f64(m1v);
+    let y = tr.to_f64(m2v);
+    let o = tr.to_f64(ov);
+    let r = match kind {
+        0 | 2 => tr.bcx.ins().fma(x, y, o),
+        1 => {
+            let no = tr.bcx.ins().fneg(o);
+            tr.bcx.ins().fma(x, y, no)
+        }
+        _ => {
+            let nx = tr.bcx.ins().fneg(x);
+            tr.bcx.ins().fma(nx, y, o)
+        }
+    };
+    Ok(Some((r, Ty::F)))
+}
+
 fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String> {
     Ok(match e {
         IrExpr::ConstF(x) => {
@@ -770,9 +827,19 @@ fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String
             }
         }
         IrExpr::BinOp { op, a, b } => {
-            let av = emit_ir_expr(tr, a)?;
-            let bv = emit_ir_expr(tr, b)?;
-            tr.binop_ir(*op, av, bv)?
+            if fma_enabled() && matches!(*op, Arith::Add | Arith::Sub) {
+                if let Some(r) = emit_ir_fma(tr, *op, a, b)? {
+                    r
+                } else {
+                    let av = emit_ir_expr(tr, a)?;
+                    let bv = emit_ir_expr(tr, b)?;
+                    tr.binop_ir(*op, av, bv)?
+                }
+            } else {
+                let av = emit_ir_expr(tr, a)?;
+                let bv = emit_ir_expr(tr, b)?;
+                tr.binop_ir(*op, av, bv)?
+            }
         }
         IrExpr::Cmp { op, a, b } => {
             let av = emit_ir_expr(tr, a)?;
@@ -3574,7 +3641,22 @@ impl<'a, 'b> Translator<'a, 'b> {
             (t.0, e.0)
         };
         if self.vec2 {
-            // Vector select does not lower on x86; scalarize per lane.
+            if c.1 != Ty::F {
+                // Vector bitselect: expand 0/1 condition lanes to
+                // all-ones/all-zero masks (icmp), then blend. Lowers
+                // to pblendvb/and-or on x86 and selects exactly the
+                // same lanes as the scalarized form below.
+                let z = self.viconst(0);
+                let mask = self.bcx.ins().icmp(IntCC::NotEqual, c.0, z);
+                let mask = if rty == Ty::F {
+                    self.bcx.ins().bitcast(ctypes::F64X2, MemFlags::new(), mask)
+                } else {
+                    mask
+                };
+                let r = self.bcx.ins().bitselect(mask, tv, ev);
+                return Ok((r, rty));
+            }
+            // Float conditions keep the scalarized form.
             let mut acc = if rty == Ty::F {
                 let z = self.fconst(0.0);
                 self.splat1(z, Ty::F)
@@ -4257,6 +4339,14 @@ fn parallel_enabled() -> bool {
 
 fn vec2_enabled() -> bool {
     std::env::var_os("BRIAN_RUST_NO_VEC2").is_none()
+}
+
+/// Opt-in FMA contraction for the IR path (BRIAN_RUST_FMA=1). Fusing
+/// mul+add changes rounding vs strict-IEEE Cython (-ffp-contract=off),
+/// so it is off by default; results stay deterministic and match
+/// default (-ffast-math) Cython much more closely. IR path only.
+fn fma_enabled() -> bool {
+    std::env::var_os("BRIAN_RUST_FMA").is_some()
 }
 
 fn cached_parallelism() -> usize {

@@ -1,16 +1,20 @@
 # Rust runtime target for Brian2 — design decisions
 
 This branch (`rust-vm-target`, off upstream `master`) adds a runtime code
-generation target named `"rust"`: a pre-compiled Rust bytecode-VM interpreter
-for Brian2 operations. Simulations with this target compile **no model code**
+generation target named `"rust"`: a pre-compiled Rust engine for Brian2
+operations. Simulations with this target compile **no model code**
 — no Cython layer, no standalone project, no `cargo` build per model. The
 Rust extension is built once (maturin) when the environment is installed;
 after that, `net.run()` translates Brian2's already-scheduled statements to
-bytecode (milliseconds) and executes them in Rust.
+bytecode plus a typed SSA IR (milliseconds) and executes them in Rust.
 
-Decisions below were settled in a grilling session before implementation.
-Status: **milestone 1 (neurons-only tracer) complete and verified**;
-synapses are milestone 2 (currently handled by per-operation fallback).
+Decisions below were settled in a grilling session before implementation;
+milestone sections record where the implementation superseded them.
+Status: **milestones 1-4 complete** — Cranelift JIT primary (scalar VM
+fallback), Rust-owned span timestep loop, single-pass synapses, F64X2
+vec2 kernels, and AST->SSA typed-IR emission with bytecode retained as
+fallback. Default execution is single-threaded bit-identical to strict
+IEEE Cython; parallelism and FMA contraction are opt-in.
 
 ## Settled decisions
 
@@ -23,6 +27,8 @@ synapses are milestone 2 (currently handled by per-operation fallback).
    served as reference design only — it JIT-compiles generated C++ in memory
    for runtime mode, which is the architectural template; Rust has no
    Cling equivalent, hence the interpreter design instead of codegen.
+   (Superseded in part: in-process Cranelift JIT now provides the
+   native-code path without generated source; see the JIT milestone.)
 3. **Seam**: reuse Brian2's Python layer entirely (parsing, integrators,
    scheduling, variable/synapse arrays). The Rust target is a new execution
    backend behind the existing statement abstraction, like the `numpy`
@@ -39,10 +45,13 @@ synapses are milestone 2 (currently handled by per-operation fallback).
    matched or beat it wherever both applied. Expressions/functions
    become bytecode; templates are hand-written pre-compiled
    Rust/Python.
-5. **Loop ownership**: Python's `Network.run` timestep loop dispatches per
-   operation (v1). This keeps scheduling semantics identical, lets
-   Python-side operations (`run_regularly` abstract code, network
-   operations) interleave unchanged, and enables per-operation fallback.
+5. **Loop ownership** (superseded — see span milestone): originally
+   Python's `Network.run` timestep loop dispatches per operation (v1).
+   This keeps scheduling semantics identical, lets Python-side
+   operations (`run_regularly` abstract code, network operations)
+   interleave unchanged, and enables per-operation fallback. Span
+   sessions now let Rust own the loop when every active operation is a
+   Rust operation on one clock; any doubt falls back to per-op dispatch.
 6. **Full parity via per-operation fallback**: any operation the VM cannot
    execute (unsupported template, unsupported function such as `poisson()`,
    user Python functions in equations) falls back to the numpy target for
@@ -74,14 +83,14 @@ synapses are milestone 2 (currently handled by per-operation fallback).
    range domains, bit-identically; it is available opt-in via
    `BRIAN_RUST_PARALLEL=1` and stays off by default until single-core
    performance and synapses are in shape (see parallel milestone below).
-9. **Tracer scope (milestone 1)**: `NeuronGroup` operations only —
+9. **Tracer scope (milestone 1, historical)**: `NeuronGroup` operations only —
    `stateupdate`, `threshold`, `reset`, `statemonitor`, `spikemonitor` —
    with Euler gating, RK4/exponential-Euler supported by construction
    (statements arrive integrator-expanded), core math + `rand`/`randn`,
    and `TimedArray` (1-D and 2-D, including the Cython index formula
    `(int)((t/epsilon + 0.5)/K)`). Subgroups (incl. offsets) work via the
    `var[index_array[domain_value]]` access rule.
-10. **Synapses (milestone 2, next)**: homogeneous `Synapses` with
+10. **Synapses (milestone 2, done — see synapse milestone)**: homogeneous `Synapses` with
     `on_pre`/`on_post`, summed/shared/constant-over-dt variables, synapse
     state variables, `connect()` arrays, `SpikeGeneratorGroup`,
     `RateMonitor`. Delays and electrical synapses deferred to phase 3
@@ -390,11 +399,11 @@ time): neuron steady 0.199s vs 0.200s IR-off (N=10k x 200ms), large-N
 in-process builds (numpy-vs-Cython mismatches identically), so
 parity tests must use explicit edge lists.
 
-Refractory was the dominant remaining bench gap (ablation at
-N=100k x 20ms: stateupdate-only tied with Cython, full model without
-refractory tied, adding refractory cost rust +0.083s vs Cython
-+0.005s), because conditional writes made stateupdate IR-ineligible
-and bailed vec2 entirely. Fixed branchlessly on both paths: the
+Refractory handling was a major remaining bench gap (conditional
+writes made stateupdate IR-ineligible and bailed vec2 entirely;
+interleaved re-measurement below puts the true delta at rust +0.038s
+vs Cython +0.015s — an earlier non-interleaved ablation overstated
+it as +0.083s). Fixed branchlessly on both paths: the
 bytecode vec2 Store/StoreOp cond lowering now selects instead of
 Err-ing, and the IR gained `assigncond` (builder emits it only for
 draw-free value expressions — a skipped Cython store also skips its
@@ -402,16 +411,27 @@ rand() draws, so the select must not change draw order; cond storeops
 stay ineligible). Canonical bench: 0.210s -> 0.197s steady (N=10k),
 0.168s -> 0.155s (N=100k); 26/26 parity in all modes.
 
-FMA/AVX ceiling, probed directly against Cranelift 0.130.2 (host has
-FMA+AVX2+AVX512): mul+add compiles to separate `vmulpd`+`vaddpd`
-(Cranelift neither contracts nor exposes an fma IR op; an imported
-`fma` stays a real `call`), and F64X4 fails compilation outright
-("Unexpected SSA-value type: f64x4"). F64X2 is the FP vector ceiling,
-so the remaining ~1.6x steady-state gap to `-march=native -ffast-math`
-Cython (AVX2 width + FMA contraction) is a backend ceiling under the
-bit-exact-vs-strict-Cython contract, not an engineering miss. Closing
-it would require an LLVM backend — a separate project decision, not
-scheduled.
+Corrections after external review (the first version of this note
+overstated both the refractory attribution and the Cranelift limits):
+the initial ablation suffered order effects; interleaved medians at
+N=100k x 20ms put the refractory delta at rust +0.038s vs Cython
++0.015s, and the assigncond fix's canonical gain was 0.013s at 100k.
+Cranelift 0.130.2 *does* have an `fma` IR op (x64 lowers it to
+`vfmadd213sd/pd`) and a `bitselect` op (pblendvb/and-or lowering);
+what it will not do is auto-contract mul+add, which would break the
+strict-parity contract anyway. Both are now used: vec2 selects go
+through mask+bitselect (bit-exact; measured neutral on refractory,
+where per-lane bool cond loads dominate over the select itself), and
+opt-in `BRIAN_RUST_FMA=1` fuses Add/Sub-of-Mul patterns on the IR
+path only (RK4 cubic −2%, euler neutral; validation-model voltage
+diffs vs strict ≤2.8e-17 with spike trains unchanged — the strict
+parity suite runs with FMA off, the default). F64X4 remains
+unsupported ("Unexpected SSA-value type: f64x4", verified), so F64X2
+width is still the ceiling. Interleaved gap decomposition at 100k:
+stateupdate +0.021s, refractory excess +0.023s, threshold/reset
++0.009s, monitor +0.004s (rust − cython). An LLVM backend could lift
+the width/FMA limits but is parked: no compute-bound kernel dominates
+the profile, so it would chase the wrong bottleneck today.
 
 ## Build and run
 
