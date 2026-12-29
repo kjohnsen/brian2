@@ -365,9 +365,16 @@ live in one shared thread-local `JITModule` that is never freed
 `Program` stores raw addresses. Bytecode (VM + JIT) stays as fallback
 indefinitely — for debugging and for the coverage the IR builder
 declines — and is only demoted once the IR path is proven across the
-validation set below plus broader soak (vec2-from-IR is the remaining
-structural gap: the IR emitter is scalar-only today, vec2 still comes
-from the bytecode translator).
+validation set below plus broader soak. Vec2-from-IR followed
+immediately: the IR emitter learned the vec2 Translator mode (step-2
+loop, LoadIndex lanes, const splats, call gates mirroring the bytecode
+dispatch), and `ir_vector2` is now preferred over the bytecode vec2
+kernel, which remains as fallback when IR vec2 declines. A step-size-1
+bug in the first IR vec2 build (every index >= 1 integrated twice per
+step) was caught by value-pattern probing; the vec2 parity tests now
+run in all three modes (default / `BRIAN_RUST_NO_IR=1` /
+`BRIAN_RUST_NO_VEC2=1`, 26/26 each), and steady state vs bytecode vec2
+is neutral (0.210s vs 0.211s neuron bench), as expected.
 
 Validation: 26/26 parity tests pass with IR on and with
 `BRIAN_RUST_NO_IR=1` (bytecode fallback intact). New committed tests

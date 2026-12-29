@@ -321,6 +321,9 @@ struct Program {
     // IR and translation succeeded.
     ir_scalar: Option<usize>,
     ir_vector: Option<usize>,
+    // F64X2 version of the IR vector program; preferred over the
+    // bytecode vec2 kernel (`jit_vector2`) when present.
+    ir_vector2: Option<usize>,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
@@ -714,23 +717,48 @@ fn with_ir_module<R>(
 // Band/Bor operands: integer/bool values pass through raw (mirroring
 // the bytecode Band/Bor lowering); float operands are normalized to
 // 0/1, matching C semantics for `&&`/`||`.
-fn ir_bool_operand(tr: &mut Translator, v: (IrValue, Ty)) -> (IrValue, Ty) {
+fn ir_bool_operand(
+    tr: &mut Translator,
+    v: (IrValue, Ty),
+) -> Result<(IrValue, Ty), String> {
     if v.1 == Ty::F {
+        if tr.vec2 {
+            // No vector fcmp lowering; leave float bool ops to the
+            // scalar paths.
+            return Err("vec2 IR bool float operand".into());
+        }
         let z = tr.fconst(0.0);
         let c = tr.bcx.ins().fcmp(FloatCC::NotEqual, v.0, z);
-        (tr.bcx.ins().uextend(ctypes::I64, c), Ty::B)
+        Ok((tr.bcx.ins().uextend(ctypes::I64, c), Ty::B))
     } else {
-        v
+        Ok(v)
     }
 }
 
 fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String> {
     Ok(match e {
-        IrExpr::ConstF(x) => (tr.fconst(*x), Ty::F),
+        IrExpr::ConstF(x) => {
+            let s = tr.fconst(*x);
+            let s = tr.splat1(s, Ty::F);
+            (s, Ty::F)
+        }
         IrExpr::ConstI(v) => (tr.viconst(*v), Ty::I),
         IrExpr::ConstB(b) => (tr.viconst(if *b { 1 } else { 0 }), Ty::B),
         IrExpr::Load(slot) => tr.load_slot(*slot)?,
-        IrExpr::LoadIndex => (tr.domain_value()?, Ty::I),
+        IrExpr::LoadIndex => {
+            if tr.vec2 {
+                // Two consecutive domain indices as I64X2 (mirrors the
+                // bytecode LoadIndex vec2 lowering).
+                let dv = tr.domain_value()?;
+                let base = tr.bcx.ins().splat(ctypes::I64X2, dv);
+                let z = tr.viconst(0);
+                let one = tr.iconst(1);
+                let off = tr.bcx.ins().insertlane(z, one, 1);
+                (tr.bcx.ins().iadd(base, off), Ty::I)
+            } else {
+                (tr.domain_value()?, Ty::I)
+            }
+        }
         IrExpr::BinOp { op, a, b } => {
             let av = emit_ir_expr(tr, a)?;
             let bv = emit_ir_expr(tr, b)?;
@@ -745,7 +773,7 @@ fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String
             let mut acc: Option<(IrValue, Ty)> = None;
             for v in vals {
                 let ev = emit_ir_expr(tr, v)?;
-                let x = ir_bool_operand(tr, ev);
+                let x = ir_bool_operand(tr, ev)?;
                 acc = Some(match acc {
                     None => x,
                     Some(a) => (tr.bcx.ins().band(a.0, x.0), Ty::B),
@@ -757,7 +785,7 @@ fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String
             let mut acc: Option<(IrValue, Ty)> = None;
             for v in vals {
                 let ev = emit_ir_expr(tr, v)?;
-                let x = ir_bool_operand(tr, ev);
+                let x = ir_bool_operand(tr, ev)?;
                 acc = Some(match acc {
                     None => x,
                     Some(a) => (tr.bcx.ins().bor(a.0, x.0), Ty::B),
@@ -780,6 +808,11 @@ fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String
             tr.not_ir(v)?
         }
         IrExpr::Call { func, args } => {
+            if tr.vec2 && !matches!(*func, 3 | 13 | 19) {
+                // Only sqrt (3), fabs (13) and timestep (19) have
+                // vector forms (mirrors the bytecode dispatch gate).
+                return Err("vec2 IR call".into());
+            }
             let mut vs = Vec::with_capacity(args.len());
             for a in args {
                 vs.push(emit_ir_expr(tr, a)?);
@@ -787,6 +820,9 @@ fn emit_ir_expr(tr: &mut Translator, e: &IrExpr) -> Result<(IrValue, Ty), String
             tr.call_ir(*func, vs)?
         }
         IrExpr::CallTa { slot, args } => {
+            if tr.vec2 {
+                return Err("vec2 IR timedarray call".into());
+            }
             let mut vs = Vec::with_capacity(args.len());
             for a in args {
                 vs.push(emit_ir_expr(tr, a)?);
@@ -817,6 +853,7 @@ fn compile_ir_program(
     temp_types: &[Option<Ty>],
     spec: DomainSpec,
     mat_dtypes: &[Option<DType>],
+    vec2: bool,
 ) -> Result<usize, String> {
     with_ir_module(|module| {
         let n = IR_FN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -899,7 +936,7 @@ fn compile_ir_program(
             bcx,
             slots,
             spec,
-            vec2: false,
+            vec2,
             frefs: &frefs,
             mat_dtypes,
             p_len: params[0],
@@ -946,8 +983,9 @@ fn compile_ir_program(
         for stmt in stmts {
             emit_ir_stmt(&mut tr, stmt)?;
         }
-        let one = tr.iconst(1);
-        let nxt = tr.bcx.ins().iadd(tr.pos, one);
+        // Vec2 iterations consume two domain elements per pass.
+        let step = tr.iconst(if vec2 { 2 } else { 1 });
+        let nxt = tr.bcx.ins().iadd(tr.pos, step);
         tr.bcx.ins().jump(header, &[BlockArg::Value(nxt)]);
         tr.bcx.seal_all_blocks();
         let Translator { bcx, .. } = tr;
@@ -977,6 +1015,7 @@ fn compile_ir_maybe(
     spec: DomainSpec,
     mat_dtypes: &[Option<DType>],
     enabled: bool,
+    vec2: bool,
     debug: bool,
     label: &str,
 ) -> Option<usize> {
@@ -986,7 +1025,7 @@ fn compile_ir_maybe(
     let obj = obj?;
     let stmts = decode_ir_program(obj)?;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_ir_program(&stmts, slots, temp_types, spec, mat_dtypes)
+        compile_ir_program(&stmts, slots, temp_types, spec, mat_dtypes, vec2)
     })) {
         Ok(Ok(addr)) => {
             if debug {
@@ -1159,6 +1198,7 @@ fn compile_program(
         spec_v,
         &mat_dtypes_v,
         ir_enabled_now,
+        false,
         jit_debug,
         "scalar",
     );
@@ -1169,8 +1209,23 @@ fn compile_program(
         spec_v,
         &mat_dtypes_v,
         ir_enabled_now,
+        false,
         jit_debug,
         "vector",
+    );
+    // F64X2 version of the IR vector program (range domains, stateupdate
+    // only via vec2_ok). Preferred over the bytecode vec2 kernel when it
+    // compiles; the bytecode one remains as fallback.
+    let ir_vector2 = compile_ir_maybe(
+        ir_vector_prog,
+        &slots_v,
+        &temp_types_v,
+        spec_v,
+        &mat_dtypes_v,
+        ir_enabled_now && vec2_ok && spec_v == DomainSpec::Range,
+        true,
+        jit_debug,
+        "vector2",
     );
     Ok(Program {
         scalar_prog: scalar_prog_v,
@@ -1197,6 +1252,7 @@ fn compile_program(
         jit_vector2,
         ir_scalar,
         ir_vector,
+        ir_vector2,
         vector_parallel_ok,
     })
 }
@@ -1942,10 +1998,15 @@ impl Program {
             && n_dom >= PAR_MIN
             && cached_parallelism() > 1
             && parallel_enabled();
+        // Vec2 entry point: IR-compiled kernel preferred, bytecode
+        // vec2 kernel as fallback.
+        let vec2_addr = self
+            .ir_vector2
+            .or_else(|| self.jit_vector2.as_ref().map(|j| j.func_addr));
         let use_vec2 = !parallel_will_run
             && mat_ok
             && vec2_enabled()
-            && self.jit_vector2.is_some()
+            && vec2_addr.is_some()
             && state.domain_is_range
             && n_dom >= 2;
         // Typed-IR path sits below parallel/vec2 but above the
@@ -1965,9 +2026,8 @@ impl Program {
             let mut itemps2 = vec![0i64; 2 * nslots];
             self.sync_state_to_buffers_vec2(&state, &mut ftemps2, &mut itemps2);
             self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
-            let jit2 = self.jit_vector2.as_ref().unwrap();
             call_jit_addr(
-                jit2.func_addr,
+                vec2_addr.unwrap(),
                 rand_state,
                 (n_dom & !1) as i64,
                 0,
