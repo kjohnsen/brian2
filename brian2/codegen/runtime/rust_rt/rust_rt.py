@@ -1202,6 +1202,8 @@ class RustCodeObject(CodeObject):
             built.ir_scalar_prog,
             built.ir_vector_prog,
             self.template_name,
+            -1,
+            0,
         )
         # For the synapses template the spike queue object is stored
         # directly in the variables dict (Variables.add_object).
@@ -1636,6 +1638,12 @@ def _try_fuse_su_thr(su_co, thr_co):
             ir_scalar,
             ir_vector,
             "fused_su_thr",
+            # Direct spike emission: the AVX kernel appends spiking
+            # indices to the eventspace in-kernel instead of
+            # materializing _cond. Eventspace element size from the
+            # threshold codeobject's eventspace array.
+            cond_slot,
+            int(np.asarray(thr_co._eventspace()).dtype.itemsize),
         )
         return program, [(cond_slot, thr_co._scratches["_cond"])]
     except Exception:

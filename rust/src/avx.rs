@@ -206,11 +206,28 @@ enum ConstKey {
     Temp(usize),
 }
 
+/// Direct spike emission: instead of materializing `_cond` for a
+/// later compaction pass, the store to `cond_slot` appends spiking
+/// indices straight into the eventspace. Extra `mat_ptrs` entries
+/// appended after the slot-indexed ones (base = slots.len()):
+/// [ev_ptr, count_ptr, lastspike_ptr, t_ptr, not_refr_ptr].
+/// `ev_es` is the eventspace element size in bytes (4 or 8). The
+/// count slot (`ev_ptr + (ev_len-1)*ev_es`, passed via count_ptr)
+/// is loaded at entry and stored back at exit; the caller zeroes
+/// it beforehand. Null lastspike/not_refr pointers skip those
+/// side effects (mirroring the serial compaction's paired check).
+#[derive(Clone, Copy)]
+pub struct DirectInfo {
+    pub cond_slot: usize,
+    pub ev_es: usize,
+}
+
 struct Emit<'a> {
     asm: CodeAssembler,
     lanes: usize,
     avx512: bool,
     has_dq: bool,
+    direct: Option<DirectInfo>,
     slots: &'a [Slot],
     temp_tys: Vec<Option<Ty>>,
     mat_dtypes: Vec<Option<crate::DType>>,
@@ -859,6 +876,81 @@ impl<'a> Emit<'a> {
         }
     }
 
+    // Append spiking lanes of `val` (bool vector: qword lanes 0/1
+    // after a band with not_refractory, or 0/all-ones from a bare
+    // compare) to the eventspace in r14 at [r14 + count*es],
+    // count in r15. Either representation has nonzero lanes, so
+    // shifting left by 63 moves nonzero-ness into the sign bit for
+    // vpmovmskb. GP scratch: rax/rcx/rdi (+rsi for the lastspike
+    // timestamp load, restored from r10+r9 afterwards); rsi is the
+    // per-iteration index register but is re-lea'd at loop top, so
+    // clobbering it mid-iteration is safe only because we restore
+    // it before any later statement in this iteration could use it.
+    fn emit_direct(&mut self, val: usize) -> ER {
+        let d = self.direct.ok_or("avx direct without info")?;
+        let base = (self.slots.len() * 8) as i64;
+        let v = self.writable(val)?;
+        // vpmovmskb collects sign bits of each byte; after vpsllq
+        // 63 the lane sign bits sit at mask bit positions
+        // 8*lane+7, so lane = tzcnt >> 3. (No zmm movmskpd/
+        // vpmovmskb in iced: extract both ymm halves on AVX-512
+        // and combine, high half shifted by 32.)
+        if self.avx512 {
+            cv(self.asm.vpsllq(zr(v), zr(v), 63))?;
+            let t = self.alloc_xmm()?;
+            cv(self.asm.vextracti64x4(yr(t), zr(v), 0))?;
+            cv(self.asm.vpmovmskb(rcx, yr(t)))?;
+            if self.lanes > 4 {
+                cv(self.asm.vextracti64x4(yr(t), zr(v), 1))?;
+                cv(self.asm.vpmovmskb(rax, yr(t)))?;
+                cv(self.asm.shl(rax, 32))?;
+                cv(self.asm.or(rcx, rax))?;
+            }
+            self.release(t);
+        } else {
+            cv(self.asm.vpsllq(yr(v), yr(v), 63))?;
+            cv(self.asm.vpmovmskb(rcx, yr(v)))?;
+        }
+        self.release(v);
+        let mut done = self.asm.create_label();
+        let mut top = self.asm.create_label();
+        cv(self.asm.test(rcx, rcx))?;
+        cv(self.asm.jz(done))?;
+        cv(self.asm.set_label(&mut top))?;
+        cv(self.asm.test(rcx, rcx))?;
+        cv(self.asm.jz(done))?;
+        cv(self.asm.tzcnt(rax, rcx))?;
+        cv(self.asm.shr(rax, 3))?;
+        cv(self.asm.lea(rdi, rsi + rax))?;
+        cv(self.asm.blsr(rcx, rcx))?;
+        if d.ev_es == 4 {
+            cv(self.asm.mov(r14 + r15 * 4, edi))?;
+        } else {
+            cv(self.asm.mov(r14 + r15 * 8, rdi))?;
+        }
+        cv(self.asm.add(r15, 1))?;
+        // not_refractory[idx] = 0 (byte), if bound.
+        let mut nr_done = self.asm.create_label();
+        cv(self.asm.mov(rax, rdx + base + 32))?;
+        cv(self.asm.test(rax, rax))?;
+        cv(self.asm.jz(nr_done))?;
+        cv(self.asm.mov(byte_ptr(rax + rdi), 0))?;
+        cv(self.asm.set_label(&mut nr_done))?;
+        // lastspike[idx] = t, if bound.
+        let mut ls_done = self.asm.create_label();
+        cv(self.asm.mov(rax, rdx + base + 16))?;
+        cv(self.asm.test(rax, rax))?;
+        cv(self.asm.jz(ls_done))?;
+        cv(self.asm.mov(rsi, rdx + base + 24))?;
+        cv(self.asm.mov(rsi, rsi + 0))?;
+        cv(self.asm.mov(rax + rdi * 8, rsi))?;
+        cv(self.asm.lea(rsi, r10 + r9))?;
+        cv(self.asm.set_label(&mut ls_done))?;
+        cv(self.asm.jmp(top))?;
+        cv(self.asm.set_label(&mut done))?;
+        Ok(())
+    }
+
     fn store_slot(&mut self, slot: usize, val: (usize, Ty)) -> ER {
         self.cache.remove(&slot);
         match &self.slots[slot] {
@@ -870,7 +962,11 @@ impl<'a> Emit<'a> {
                 } else {
                     self.store_vec(r13 + disp, val.0)?;
                 }
-                if let Some(mdt) = self.mat_dtypes[slot] {
+                if self.direct.map_or(false, |d| d.cond_slot == slot) {
+                    // Direct emission: append spiking lanes to the
+                    // eventspace instead of materializing _cond.
+                    self.emit_direct(val.0)?;
+                } else if let Some(mdt) = self.mat_dtypes[slot] {
                     // Mirror the Cranelift path: also write the
                     // materialized array at [mat_ptrs[slot] + idx*es]
                     // (rdx holds mat_ptrs on SysV) when bound.
@@ -1740,6 +1836,20 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
         cv(e.asm.mov(r11, rdi))?; // len
         // mat_ptrs was at [rsp+8] at entry; 4 pushes moved rsp by 32.
         cv(e.asm.mov(rdx, rsp + 40))?;
+        if let Some(d) = e.direct {
+            // Direct emission state: r14 = ev_ptr, r15 = count
+            // (loaded from the count slot, stored back at exit).
+            cv(e.asm.push(r14))?;
+            cv(e.asm.push(r15))?;
+            let base = (e.slots.len() * 8) as i64;
+            cv(e.asm.mov(r14, rdx + base))?;
+            cv(e.asm.mov(rax, rdx + base + 8))?;
+            if d.ev_es == 4 {
+                cv(e.asm.mov(r15d, dword_ptr(rax)))?;
+            } else {
+                cv(e.asm.mov(r15, rax + 0))?;
+            }
+        }
     }
     let mut top = e.asm.create_label();
     let mut exit = e.asm.create_label();
@@ -1757,6 +1867,19 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
     cv(e.asm.jl(top))?;
     cv(e.asm.set_label(&mut exit))?;
     cv(e.asm.vzeroupper())?;
+    if !win {
+        if let Some(d) = e.direct {
+            let base = (e.slots.len() * 8) as i64;
+            cv(e.asm.mov(rax, rdx + base + 8))?;
+            if d.ev_es == 4 {
+                cv(e.asm.mov(dword_ptr(rax), r15d))?;
+            } else {
+                cv(e.asm.mov(rax + 0, r15))?;
+            }
+            cv(e.asm.pop(r15))?;
+            cv(e.asm.pop(r14))?;
+        }
+    }
     cv(e.asm.pop(rsi))?;
     cv(e.asm.pop(r13))?;
     cv(e.asm.pop(r12))?;
@@ -1780,7 +1903,13 @@ pub fn compile_avx(
     slots: &[Slot],
     temp_types: &[Option<Ty>],
     mat_dtypes: &[Option<crate::DType>],
+    direct: Option<DirectInfo>,
 ) -> Option<AvxKernel> {
+    if direct.is_some() && cfg!(target_os = "windows") {
+        // Direct emission needs mat_ptrs staged in rdx (SysV only);
+        // Windows already declines materialized temps below.
+        return None;
+    }
     if mat_dtypes.iter().any(|m| m.is_some()) {
         // Materialized temps (e.g. the threshold template's _cond
         // scratch) are supported on SysV targets for the common
@@ -1862,6 +1991,7 @@ pub fn compile_avx(
         lanes: cpu.lanes,
         avx512: cpu.avx512,
         has_dq: cpu.has_dq,
+        direct,
         slots,
         temp_tys: temp_types.to_vec(),
         mat_dtypes: mat_dtypes.to_vec(),

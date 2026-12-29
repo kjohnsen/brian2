@@ -635,6 +635,39 @@ also leads our single-thread strict kernel (~0.65s/20 ms), mostly
 on memory passes. Closing that last gap needs reset fusion +
 parallel compaction/reset; deferred as high-complexity.
 
+## Parallel compaction/reset and direct emission (2026-12-29)
+
+Expert review corrected the plan: cpp_standalone does NOT fuse
+threshold+reset (separate codeobjects; the thresholder appends
+directly to the eventspace and stamps lastspike/clears
+not_refractory inline, no _cond array). Profile-first sequence
+adopted instead: pool passes first, direct emission second,
+branch-guarded reset fusion only if reset still exceeds ~5%.
+
+Landed first: **parallel compaction** (pool job kind: chunked scan
+with inline nr/lastspike side effects, deterministic in-order
+merge — bit-identical eventspace) and **parallel reset**
+(index-domain dispatch gated on template_name=="reset" + no-RNG;
+`domain_value` now honors pos_offset for I32/I64 domains, a latent
+chunking bug). Pool generalized to Kernel/Compact job kinds.
+Canonical 1M/20ms parallel: 0.42s -> 0.19s, level with
+cpp_standalone omp=10 (~0.19s). Also explained the HH50k
+parallel+FASTMATH anomaly (1.043s slower than strict): serial
+compaction over the full cond array each step; now 0.32s.
+
+Then **direct spike emission** in the fused AVX kernel (serial
+path): the _cond store becomes an in-kernel tzcnt append loop
+(vpsllq 63 -> vpmovmskb -> tzcnt/blsr) writing the eventspace plus
+nr/lastspike side effects, mirroring standalone's thresholder.
+Remainder lanes still materialize _cond and are appended by the
+dispatcher. Measured neutral at 1M serial (A1 had already
+parallelized the pass it eliminates) but kept: it is the
+standalone-shaped design, removes a full-array pass on the serial
+path, and the normal kernel still drives parallel/fallback.
+Kill switch BRIAN_RUST_NO_DIRECT=1. Branch-guarded reset fusion
+deferred: with reset parallel over sparse eventspaces it is
+expected <5%; revisit only on a profile showing otherwise.
+
 Also fixed (found via the env-gated `BRIAN_RUST_DUMP_AVX` kernel
 dump hook): the FASTMATH timestep reciprocal divided dt by 1.0
 instead of computing 1/dt (vdivsd operand order) — refractory

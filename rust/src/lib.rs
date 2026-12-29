@@ -321,6 +321,11 @@ struct Program {
     // lanes*8-byte stride and one extra scratch slot.
     avx_addr: Option<usize>,
     avx_lanes: usize,
+    // Direct-emission AVX variant (addr, lanes, ev element size):
+    // appends spiking indices to the eventspace in-kernel instead
+    // of materializing _cond. Serial path only for now; the
+    // parallel path keeps the _cond kernel + parallel compaction.
+    avx_direct: Option<(usize, usize, usize)>,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
@@ -1144,6 +1149,7 @@ fn compile_avx_maybe(
     mat_dtypes: &[Option<DType>],
     enabled: bool,
     debug: bool,
+    direct: Option<avx::DirectInfo>,
 ) -> Option<(usize, usize)> {
     if !enabled {
         return None;
@@ -1151,7 +1157,7 @@ fn compile_avx_maybe(
     let obj = obj?;
     let stmts = decode_ir_program(obj)?;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        avx::compile_avx(&stmts, slots, temp_types, mat_dtypes)
+        avx::compile_avx(&stmts, slots, temp_types, mat_dtypes, direct)
     })) {
         Ok(Some(k)) => {
             if debug {
@@ -1190,6 +1196,8 @@ fn compile_program(
     ir_scalar_prog: Option<&Bound<'_, PyAny>>,
     ir_vector_prog: Option<&Bound<'_, PyAny>>,
     template_name: String,
+    direct_cond_slot: i64,
+    direct_ev_es: i64,
 ) -> PyResult<Program> {
     let (rand_ptr, dt1, size) = array_ptr(rand_buffer)?;
     let (rand_idx, dt2, _) = array_ptr(rand_buffer_index)?;
@@ -1305,10 +1313,42 @@ fn compile_program(
         &mat_dtypes_v,
         ir_enabled_now && vec2_ok && spec_v == DomainSpec::Range && avx_enabled(),
         jit_debug,
+        None,
     );
     let (avx_addr, avx_lanes) = match avx_kernel {
         Some((a, l)) => (Some(a), l),
         None => (None, 0),
+    };
+    // Direct-emission variant of the same kernel (fused SU+thr span
+    // programs only, gated by the Python builder): appends spiking
+    // indices to the eventspace in-kernel instead of materializing
+    // _cond for a compaction pass. Compiled alongside the normal
+    // kernel, which still drives the parallel and fallback paths.
+    let direct_info = if direct_cond_slot >= 0 && (direct_ev_es == 4 || direct_ev_es == 8) {
+        Some(avx::DirectInfo {
+            cond_slot: direct_cond_slot as usize,
+            ev_es: direct_ev_es as usize,
+        })
+    } else {
+        None
+    };
+    let avx_direct = match direct_info {
+        Some(di) => compile_avx_maybe(
+            ir_vector_prog,
+            &slots_v,
+            &temp_types_v,
+            &mat_dtypes_v,
+            ir_enabled_now
+                && vec2_ok
+                && spec_v == DomainSpec::Range
+                && avx_enabled()
+                && avx_kernel.is_some()
+                && !direct_disabled(),
+            jit_debug,
+            Some(di),
+        )
+        .map(|(a, l)| (a, l, di.ev_es)),
+        None => None,
     };
     // Parallel execution runs the IR vector kernel over disjoint
     // chunks; the bytecode-program check (prog_parallel_ok) still
@@ -1342,6 +1382,7 @@ fn compile_program(
         ir_vector2,
         avx_addr,
         avx_lanes,
+        avx_direct,
         vector_parallel_ok,
         template_name,
         prog_no_rand,
@@ -2126,6 +2167,11 @@ impl Program {
             && mat_ok
             && ir_enabled()
             && (self.ir_scalar.is_some() || self.ir_vector.is_some());
+        // Set when the serial AVX bulk ran the direct-emission
+        // kernel: (tail_start, count written by the kernel). The
+        // remainder kernels materialized _cond[tail_start..], which
+        // the compaction site appends after the kernel's spikes.
+        let mut direct_tail: Option<(usize, usize)> = None;
         if use_vec2 {
             // Vec2 path: scalar phase via the VM (once per execute),
             // synced into both temp layouts; the vectorized kernel
@@ -2146,18 +2192,68 @@ impl Program {
                     let mut favx = vec![0.0f64; (nslots + 2) * lanes];
                     let mut iax = vec![0i64; (nslots + 2) * lanes];
                     self.sync_state_to_buffers_lanes(&state, &mut favx, &mut iax, lanes);
-                    call_jit_addr(
-                        addr,
-                        rand_state,
-                        main as i64,
-                        0,
-                        &slot_ptrs,
-                        &mut favx,
-                        &mut iax,
-                        domain_ptr,
-                        &mat_ptrs,
-                    );
-                    draw_error_check()?;
+                    // Direct emission gate: fused program with a
+                    // compiled direct variant whose element size
+                    // matches this eventspace, byte-bool
+                    // not_refractory (kernel stores 0u8), and a
+                    // compaction spec present.
+                    let direct = match (self.avx_direct, &compact) {
+                        (Some((daddr, dlanes, des)), Some(c))
+                            if dlanes == lanes
+                                && ((des == 4 && c.ev_dtype == DType::I32)
+                                    || (des == 8 && c.ev_dtype == DType::I64))
+                                && c.not_refr.map_or(true, |(_, d)| d == DType::Bool) =>
+                        {
+                            Some((daddr, des))
+                        }
+                        _ => None,
+                    };
+                    if let Some((daddr, des)) = direct {
+                        let c = compact.as_ref().unwrap();
+                        write_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1, Value::I(0));
+                        // Side effects are paired (mirroring the
+                        // serial compaction): pass nulls unless both
+                        // not_refractory and lastspike are present.
+                        let (nr_ptr, ls_ptr) = match (c.not_refr, c.lastspike) {
+                            (Some((p, _)), Some(ls)) => (p as i64, ls as i64),
+                            _ => (0, 0),
+                        };
+                        let mut tcell = vec![c.t];
+                        let mut matd = mat_ptrs.clone();
+                        matd.push(c.ev_ptr as i64);
+                        matd.push((c.ev_ptr as usize + (c.ev_len - 1) * des) as i64);
+                        matd.push(ls_ptr);
+                        matd.push(tcell.as_mut_ptr() as i64);
+                        matd.push(nr_ptr);
+                        call_jit_addr(
+                            daddr,
+                            rand_state,
+                            main as i64,
+                            0,
+                            &slot_ptrs,
+                            &mut favx,
+                            &mut iax,
+                            domain_ptr,
+                            &matd,
+                        );
+                        draw_error_check()?;
+                        let base_count =
+                            read_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1).to_i64() as usize;
+                        direct_tail = Some((main, base_count));
+                    } else {
+                        call_jit_addr(
+                            addr,
+                            rand_state,
+                            main as i64,
+                            0,
+                            &slot_ptrs,
+                            &mut favx,
+                            &mut iax,
+                            domain_ptr,
+                            &mat_ptrs,
+                        );
+                        draw_error_check()?;
+                    }
                     covered = main;
                 }
             }
@@ -2347,7 +2443,25 @@ impl Program {
             }
         }
         if let Some(c) = &compact {
-            if parallel_enabled() && cached_parallelism() > 1 && c.cond_len >= PAR_MIN {
+            if let Some((tail_start, base_count)) = direct_tail {
+                // Direct emission covered [0, tail_start); append the
+                // remainder's materialized _cond tail (with the same
+                // nr/lastspike side effects) and finalize the count.
+                let mut count = base_count;
+                for i in tail_start..c.cond_len {
+                    if read_value(c.cond_ptr, c.cond_dtype, i).to_bool() {
+                        write_value(c.ev_ptr, c.ev_dtype, count, Value::I(i as i64));
+                        count += 1;
+                        if let (Some((nrp, nrd)), Some(lsp)) = (c.not_refr, c.lastspike) {
+                            write_value(nrp, nrd, i, Value::B(false));
+                            unsafe {
+                                *lsp.add(i) = c.t;
+                            }
+                        }
+                    }
+                }
+                write_value(c.ev_ptr, c.ev_dtype, c.ev_len - 1, Value::I(count as i64));
+            } else if parallel_enabled() && cached_parallelism() > 1 && c.cond_len >= PAR_MIN {
                 self.run_compact_parallel(c)?;
             } else {
                 compact_threshold(c);
@@ -3860,6 +3974,12 @@ fn vec2_enabled() -> bool {
 /// AVX2/AVX-512 IR emitter (Bet A). Kill switch: BRIAN_RUST_NO_AVX=1.
 fn avx_enabled() -> bool {
     std::env::var_os("BRIAN_RUST_NO_AVX").is_none()
+}
+
+/// Direct spike emission in the fused AVX kernel. Kill switch:
+/// BRIAN_RUST_NO_DIRECT=1 (falls back to _cond + compaction).
+fn direct_disabled() -> bool {
+    std::env::var_os("BRIAN_RUST_NO_DIRECT").is_some()
 }
 
 /// Opt-in fast-math mode (BRIAN_RUST_FASTMATH=1): polynomial
