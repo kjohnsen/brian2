@@ -1468,7 +1468,9 @@ class _SpanSession:
         self.rust = rust
         self.leader = leader
         self.timestep_arr = timestep_arr
-        self.last_tick = -1
+        # Ticks are 0-based and global across run segments; the
+        # next step to execute is timestep_arr[0] at build time.
+        self.last_tick = int(timestep_arr[0]) - 1
         self.active = True
         self.flushed = False
         self.statemonitors = statemonitors  # [(codeobj, [varnames])]
@@ -1482,12 +1484,34 @@ class _SpanSession:
         self._codeobjs = []  # all participant code objects (builder-filled)
 
 
+# Sessions are rebuilt at every run segment; the generation stamps
+# per-codeobject resolution cache entries (_session_for).
+_SPAN_GENERATION = [0]
+
+
 def _session_for(codeobj):
-    device = codeobj.device
-    mapping = getattr(device, "_rust_span_sessions", None)
-    if mapping is not None:
-        return mapping.get(id(codeobj))
-    return getattr(device, "_rust_span_session", None)
+    # Brian2 stores weakref proxies in obj.code_objects, while
+    # execution calls the referent code objects directly — identity
+    # (id) lookups miss. Resolve by equality against participant
+    # proxies (proxy __eq__ forwards to the referent), then cache
+    # the answer on the code object for this generation.
+    cached = getattr(codeobj, "_rust_span_session_cached", None)
+    if cached is not None and cached[0] == _SPAN_GENERATION[0]:
+        return cached[1]
+    sessions = getattr(codeobj.device, "_rust_span_all", None) or []
+    found = None
+    for session in sessions:
+        for co in session._codeobjs:
+            if co is codeobj or co == codeobj:
+                found = session
+                break
+        if found is not None:
+            break
+    try:
+        codeobj._rust_span_session_cached = (_SPAN_GENERATION[0], found)
+    except Exception:
+        pass
+    return found
 
 
 def _breakpoint_fires(session, tick):
@@ -1772,6 +1796,7 @@ def _build_span_sessions(network):
 def _prepare_span(network):
     from brian2.devices.device import get_device
 
+    _SPAN_GENERATION[0] += 1
     device = get_device()
     sessions = []
     if not os.environ.get("BRIAN_RUST_NO_SPAN"):
