@@ -19,6 +19,7 @@ executed by the numpy target instead (per operation, results unchanged).
 
 import ast
 import numbers
+import os
 import re
 
 import numpy as np
@@ -867,6 +868,7 @@ class RustCodeObject(CodeObject):
             device.randn_buffer,
             device.randn_buffer_index,
         )
+        _install_span_hook()
 
     # -- helpers ------------------------------------------------------------
     def _setup_materialize(self, built):
@@ -961,11 +963,27 @@ class RustCodeObject(CodeObject):
             self._cache.clear()
             return None
         if block == "after_run":
+            session = getattr(self.device, "_rust_span_session", None)
+            if session is not None and (self is session.leader or self == session.leader):
+                _flush_span(session)
             if self.template_name == "threshold":
                 self._eventspace()[-1] = 0
             return None
         if block != "run":
             return None
+        session = getattr(self.device, "_rust_span_session", None)
+        if session is not None and session.active:
+            tick = int(session.timestep_arr[0])
+            if tick == session.last_tick:
+                return None
+            if (self is session.leader or self == session.leader) and tick == session.last_tick + 1:
+                session.rust.run_step(tick)
+                session.last_tick = tick
+                return None
+            # Schedule assumption violated (gap or non-leader first):
+            # flush buffered monitor rows, then use per-op dispatch.
+            session.active = False
+            _flush_span(session)
         template = self.template_name
         if template == "stateupdate":
             self._program.execute(self._domain_n(), None, self._materialize)
@@ -1039,6 +1057,191 @@ class RustCodeObject(CodeObject):
         count[events - start] += 1
 
 
+# -- Span sessions: Rust-owned timestep loop for eligible networks -------
+#
+# When every active operation in a network is a Rust operation on a
+# single Clock, the first-scheduled Rust code object ("leader") runs the
+# whole timestep inside Rust (`SpanSession.run_step`) instead of paying
+# per-operation Python dispatch; the remaining participants no-op for
+# that tick. Sessions are prepared from a device `network_before_run`
+# hook (installed lazily on first Rust code object creation) and are
+# dropped entirely (per-op dispatch) whenever eligibility cannot be
+# proven. Monitor recordings are buffered in Rust and flushed into the
+# device arrays at segment end (or when a span is abandoned mid-run).
+
+
+class _SpanSession:
+    def __init__(self, rust, leader, timestep_arr, statemonitors, spikemonitors):
+        self.rust = rust
+        self.leader = leader
+        self.timestep_arr = timestep_arr
+        self.last_tick = -1
+        self.active = True
+        self.flushed = False
+        self.statemonitors = statemonitors  # [(codeobj, [varnames])]
+        self.spikemonitors = spikemonitors  # [(codeobj, [varnames])]
+
+
+def _participant_spec(codeobj):
+    template = codeobj.template_name
+    extras = {}
+    domain_n = 0
+    if template == "stateupdate":
+        domain_n = codeobj._domain_n()
+    elif template == "threshold":
+        domain_n = codeobj._domain_n()
+        uses_refractory = bool(codeobj._template_kwds.get("_uses_refractory"))
+        extras = {
+            "cond": codeobj._scratches["_cond"],
+            "eventspace": codeobj._eventspace(),
+            "not_refractory": codeobj._cached_array("not_refractory", "not_refractory")
+            if uses_refractory
+            else None,
+            "lastspike": codeobj._cached_array("lastspike", "lastspike")
+            if uses_refractory
+            else None,
+        }
+    elif template == "reset":
+        extras = {"eventspace": codeobj._eventspace()}
+    elif template == "statemonitor":
+        extras = {
+            "indices": codeobj._cached_array("_indices", "_indices"),
+            "scratches": [
+                (name[len("_to_record_") :], arr)
+                for name, arr in codeobj._scratches.items()
+            ],
+        }
+    elif template == "spikemonitor":
+        extras = {
+            "eventspace": codeobj._eventspace(),
+            "start": int(codeobj._cached_scalar("_source_start")),
+            "stop": int(codeobj._cached_scalar("_source_stop")),
+            "count": codeobj._cached_array("count", "count"),
+            "scratches": [
+                (name[len("_to_record_") :], arr)
+                for name, arr in codeobj._scratches.items()
+            ],
+        }
+    spec = (codeobj._program, template, domain_n, codeobj._materialize, extras)
+    varnames = [name for name, _arr in extras.get("scratches", [])]
+    return spec, varnames
+
+
+def _build_span_session(network):
+    from brian2.core.base import BrianObject
+    from brian2.core.clocks import Clock
+    from brian2.devices.device import get_device
+
+    active = [obj for obj in network.sorted_objects if obj.active]
+    if not active:
+        return None
+    clock = getattr(active[0], "clock", None) or active[0]._clock
+    if not isinstance(clock, Clock):
+        return None
+    specs = []
+    statemonitors = []
+    spikemonitors = []
+    leader = None
+    for obj in active:
+        if (getattr(obj, "clock", None) or obj._clock) is not clock:
+            return None
+        if type(obj).run is not BrianObject.run:
+            return None
+        codeobjs = obj.code_objects
+        if not codeobjs:
+            continue
+        for codeobj in codeobjs:
+            if not isinstance(codeobj, RustCodeObject):
+                return None
+            if codeobj.template_name not in SUPPORTED_TEMPLATES:
+                return None
+            spec, varnames = _participant_spec(codeobj)
+            specs.append(spec)
+            if leader is None:
+                leader = codeobj
+            if codeobj.template_name == "statemonitor":
+                statemonitors.append((codeobj, varnames))
+            elif codeobj.template_name == "spikemonitor":
+                spikemonitors.append((codeobj, varnames))
+    if leader is None:
+        return None
+    ext = _load_extension()
+    rust_session = ext.SpanSession(specs, float(clock.dt_))
+    timestep_arr = np.asarray(get_device().get_value(clock.variables["timestep"]))
+    return _SpanSession(rust_session, leader, timestep_arr, statemonitors, spikemonitors)
+
+
+def _prepare_span(network):
+    from brian2.devices.device import get_device
+
+    device = get_device()
+    session = None
+    if not os.environ.get("BRIAN_RUST_NO_SPAN"):
+        try:
+            session = _build_span_session(network)
+        except Exception:
+            session = None
+    device._rust_span_session = session
+    if session is not None and os.environ.get("BRIAN_RUST_JIT_DEBUG"):
+        print("brian2-rustrt: span session active", file=__import__("sys").stderr)
+
+
+def _flush_span(session):
+    if session.flushed:
+        return
+    session.flushed = True
+    for (codeobj, varnames), (t_arr, recs) in zip(
+        session.statemonitors, session.rust.take_statemonitors()
+    ):
+        if len(t_arr) == 0:
+            continue
+        owner = codeobj.owner
+        t_var = codeobj.variables["t"]
+        dyn_t = codeobj.device.get_value(t_var, access_data=False)
+        old = len(dyn_t)
+        owner.resize(old + len(t_arr))
+        t_data = np.asarray(codeobj.device.get_value(t_var))
+        t_data[old:] = t_arr
+        for varname, rec in zip(varnames, recs):
+            dyn = np.asarray(codeobj.device.get_value(codeobj.variables[varname]))
+            dyn[old:] = rec.reshape(len(t_arr), -1)
+    for (codeobj, varnames), (i_arr, _t_arr, recs) in zip(
+        session.spikemonitors, session.rust.take_spikemonitors()
+    ):
+        if len(i_arr) == 0:
+            continue
+        owner = codeobj.owner
+        n_array = codeobj._cached_array("N_array", "N")
+        old = int(n_array[0])
+        owner.resize(old + len(i_arr))
+        n_array[0] = old + len(i_arr)
+        dyn_i = np.asarray(codeobj.device.get_value(codeobj.variables["i"]))
+        dyn_i[old : old + len(i_arr)] = i_arr
+        dyn_t = np.asarray(codeobj.device.get_value(codeobj.variables["t"]))
+        dyn_t[old : old + len(i_arr)] = _t_arr
+        for varname, rec in zip(varnames, recs):
+            dyn = np.asarray(codeobj.device.get_value(codeobj.variables[varname]))
+            dyn[old : old + len(i_arr)] = rec
+
+
+def _install_span_hook():
+    # Patch the RuntimeDevice class (not the instance, which may not
+    # exist yet at import time): Network.before_run's device_override
+    # dispatch finds the attribute on the class.
+    from brian2.devices.device import RuntimeDevice
+
+    if "network_before_run" in RuntimeDevice.__dict__:
+        return
+
+    def network_before_run(self, network, run_namespace):
+        from brian2.core.network import Network
+
+        Network.before_run.original_function(network, run_namespace)
+        _prepare_span(network)
+
+    RuntimeDevice.network_before_run = network_before_run
+
+
 # Fallback target for operations this target cannot execute (see the hook in
 # ``brian2.codegen.codeobject.create_runner_codeobj``).
 from brian2.codegen.runtime.numpy_rt.numpy_rt import NumpyCodeObject
@@ -1056,3 +1259,9 @@ for _fname in SUPPORTED_FUNCTIONS:
         )
 
 codegen_targets.add(RustCodeObject)
+
+# Install the span-session hook at import time: code objects are only
+# created inside Network.before_run, which is exactly when the
+# device-override dispatch happens — installing lazily from code-object
+# creation would miss the first run segment.
+_install_span_hook()

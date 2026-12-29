@@ -20,7 +20,7 @@ use cranelift::ir::{AbiParam, Block, BlockArg, FuncRef, MemFlags, Signature, Typ
 use cranelift::ir::Value as IrValue;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module as _, default_libcall_names};
-use numpy::{PyArray, PyArrayMethods};
+use numpy::{PyArray, PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -1216,7 +1216,6 @@ impl Program {
             }
             None => None,
         };
-        let domain_is_range = domain_array.is_none();
         let domain = match domain_array {
             Some(arr) => {
                 let (ptr, dtype, len) = array_ptr(arr)?;
@@ -1232,6 +1231,26 @@ impl Program {
             }
             None => Domain::Range(domain_n),
         };
+        let mut mats: Vec<(usize, *mut u8, DType)> = Vec::new();
+        if let Some(mat) = &materialize {
+            for (slot_id, arr) in mat {
+                let (p, d, _) = array_ptr(arr)?;
+                mats.push((*slot_id, p, d));
+            }
+        }
+        self.execute_core(py, domain, mats, compact)
+    }
+}
+
+impl Program {
+    fn execute_core(
+        &self,
+        py: Python<'_>,
+        domain: Domain,
+        mats: Vec<(usize, *mut u8, DType)>,
+        compact: Option<CompactInfo>,
+    ) -> PyResult<()> {
+        let domain_is_range = matches!(domain, Domain::Range(_));
         let mut cur_ptrs: Vec<*mut u8> = Vec::with_capacity(self.slots.len());
         let mut cur_kind: Vec<u8> = Vec::with_capacity(self.slots.len());
         let mut cur_dtype: Vec<DType> = Vec::with_capacity(self.slots.len());
@@ -1318,13 +1337,6 @@ impl Program {
                     cur_index.push(-1);
                     const_vals.push(Value::F(0.0));
                 }
-            }
-        }
-        let mut mats: Vec<(usize, *mut u8, DType)> = Vec::new();
-        if let Some(mat) = &materialize {
-            for (slot_id, arr) in mat {
-                let (p, d, _) = array_ptr(arr)?;
-                mats.push((*slot_id, p, d));
             }
         }
         let mut state = ExecState {
@@ -1420,6 +1432,371 @@ impl Program {
             compact_threshold(c);
         }
         Ok(())
+    }
+}
+
+// ---------- Span session: Rust-owned timestep loop ----------
+//
+// A SpanSession runs one full timestep's worth of Rust operations (in
+// schedule order) per `run_step` call, accumulating monitor recordings
+// in Rust buffers that Python flushes into the device arrays at the end
+// of the run segment. Built by the Python side only for networks where
+// every active operation is a Rust operation on a single Clock.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanTemplate {
+    StateUpdate,
+    Threshold,
+    Reset,
+    StateMonitor,
+    SpikeMonitor,
+}
+
+struct SpanParticipant {
+    program: Py<Program>,
+    template: SpanTemplate,
+    domain_n: i64,
+    mats: Vec<(usize, *mut u8, DType)>,
+    _keepalive: Vec<Py<PyAny>>,
+    cond: Option<(*mut u8, DType, usize)>,
+    ev: Option<(*mut u8, DType, usize)>,
+    not_refr: Option<(*mut u8, DType)>,
+    lastspike: Option<*mut f64>,
+    indices: Option<(*const u8, DType, usize)>,
+    rec_scratches: Vec<(*mut u8, DType, usize)>,
+    t_buffer: Vec<f64>,
+    rec_buffers: Vec<Vec<Value>>,
+    start: i64,
+    stop: i64,
+    count: Option<(*mut u8, DType)>,
+    spike_i: Vec<i64>,
+    spike_t: Vec<f64>,
+    spike_rec_buffers: Vec<Vec<Value>>,
+}
+
+fn span_domain(ptr: *const u8, dtype: DType, len: usize) -> PyResult<Domain> {
+    Ok(match dtype {
+        DType::I32 => Domain::I32(ptr as *const i32, len),
+        DType::I64 => Domain::I64(ptr as *const i64, len),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "span domain array must be int32 or int64",
+            ))
+        }
+    })
+}
+
+fn values_to_array(py: Python<'_>, vals: &[Value], dtype: DType) -> Py<PyAny> {
+    match dtype {
+        DType::F64 => PyArray1::from_vec(py, vals.iter().map(|v| v.to_f64()).collect())
+            .into_any()
+            .unbind(),
+        DType::F32 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_f64() as f32).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::I64 => PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64()).collect())
+            .into_any()
+            .unbind(),
+        DType::U64 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as u64).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::I32 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as i32).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::U32 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as u32).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::I16 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as i16).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::U16 => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as u16).collect())
+                .into_any()
+                .unbind()
+        }
+        DType::I8 => PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as i8).collect())
+            .into_any()
+            .unbind(),
+        DType::U8 | DType::Bool => {
+            PyArray1::from_vec(py, vals.iter().map(|v| v.to_i64() as u8).collect())
+                .into_any()
+                .unbind()
+        }
+    }
+}
+
+#[pyclass(unsendable)]
+struct SpanSession {
+    participants: Vec<SpanParticipant>,
+    dt: f64,
+}
+
+#[pymethods]
+impl SpanSession {
+    #[new]
+    fn new(specs: Vec<Bound<'_, PyAny>>, dt: f64) -> PyResult<Self> {
+        let mut participants = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let t = spec.cast::<PyTuple>()?;
+            let program: Py<Program> = t.get_item(0)?.extract()?;
+            let template_name: String = t.get_item(1)?.extract()?;
+            let domain_n: i64 = t.get_item(2)?.extract()?;
+            let materialize: Vec<(usize, Bound<'_, PyAny>)> = t.get_item(3)?.extract()?;
+            let extras_obj = t.get_item(4)?;
+            let extras = extras_obj.cast::<pyo3::types::PyDict>()?;
+            let mut keepalive: Vec<Py<PyAny>> = Vec::new();
+            let mut mats = Vec::new();
+            for (slot_id, arr) in &materialize {
+                let (p, d, _) = array_ptr(arr)?;
+                keepalive.push(arr.clone().unbind());
+                mats.push((*slot_id, p, d));
+            }
+            let mut dec = |key: &str| -> PyResult<Option<(*mut u8, DType, usize)>> {
+                match extras.get_item(key)? {
+                    Some(obj) if !obj.is_none() => {
+                        keepalive.push(obj.clone().unbind());
+                        Ok(Some(array_ptr(&obj)?))
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let template = match template_name.as_str() {
+                "stateupdate" => SpanTemplate::StateUpdate,
+                "threshold" => SpanTemplate::Threshold,
+                "reset" => SpanTemplate::Reset,
+                "statemonitor" => SpanTemplate::StateMonitor,
+                "spikemonitor" => SpanTemplate::SpikeMonitor,
+                other => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "unknown span template {other}"
+                    )))
+                }
+            };
+            let cond = dec("cond")?;
+            let ev = dec("eventspace")?;
+            let not_refr = dec("not_refractory")?.map(|(p, d, _)| (p, d));
+            let lastspike = dec("lastspike")?.map(|(p, _, _)| p as *mut f64);
+            let indices = dec("indices")?.map(|(p, d, l)| (p as *const u8, d, l));
+            let count = dec("count")?.map(|(p, d, _)| (p, d));
+            let mut rec_scratches = Vec::new();
+            if let Some(list) = extras.get_item("scratches")? {
+                let list = list.cast::<pyo3::types::PyList>()?;
+                for item in list.iter() {
+                    let pair = item.cast::<PyTuple>()?;
+                    let arr = pair.get_item(1)?;
+                    keepalive.push(arr.clone().unbind());
+                    rec_scratches.push(array_ptr(&arr)?);
+                }
+            }
+            let nrec = rec_scratches.len();
+            let start: i64 = extras
+                .get_item("start")?
+                .map(|o| o.extract())
+                .transpose()?
+                .unwrap_or(0);
+            let stop: i64 = extras
+                .get_item("stop")?
+                .map(|o| o.extract())
+                .transpose()?
+                .unwrap_or(0);
+            participants.push(SpanParticipant {
+                program,
+                template,
+                domain_n,
+                mats,
+                _keepalive: keepalive,
+                cond,
+                ev,
+                not_refr,
+                lastspike,
+                indices,
+                rec_scratches,
+                t_buffer: Vec::new(),
+                rec_buffers: vec![Vec::new(); nrec],
+                start,
+                stop,
+                count,
+                spike_i: Vec::new(),
+                spike_t: Vec::new(),
+                spike_rec_buffers: vec![Vec::new(); nrec],
+            });
+        }
+        Ok(SpanSession { participants, dt })
+    }
+
+    fn run_step(&mut self, py: Python<'_>, tick: i64) -> PyResult<()> {
+        let t = tick as f64 * self.dt;
+        for p in &mut self.participants {
+            match p.template {
+                SpanTemplate::StateUpdate => {
+                    let prog = p.program.bind(py).borrow();
+                    prog.execute_core(py, Domain::Range(p.domain_n), p.mats.clone(), None)?;
+                }
+                SpanTemplate::Threshold => {
+                    let (ev_ptr, ev_dtype, ev_len) = p.ev.unwrap();
+                    let (cond_ptr, cond_dtype, cond_len) = p.cond.unwrap();
+                    let compact = CompactInfo {
+                        cond_ptr,
+                        cond_dtype,
+                        cond_len,
+                        ev_ptr,
+                        ev_dtype,
+                        ev_len,
+                        not_refr: p.not_refr,
+                        lastspike: p.lastspike,
+                        t,
+                    };
+                    let prog = p.program.bind(py).borrow();
+                    prog.execute_core(
+                        py,
+                        Domain::Range(p.domain_n),
+                        p.mats.clone(),
+                        Some(compact),
+                    )?;
+                }
+                SpanTemplate::Reset => {
+                    let (ev_ptr, ev_dtype, ev_len) = p.ev.unwrap();
+                    let count = read_value(ev_ptr, ev_dtype, ev_len - 1).to_i64() as usize;
+                    let domain = span_domain(ev_ptr, ev_dtype, count)?;
+                    let prog = p.program.bind(py).borrow();
+                    prog.execute_core(py, domain, p.mats.clone(), None)?;
+                }
+                SpanTemplate::StateMonitor => {
+                    let (iptr, idtype, ilen) = p.indices.unwrap();
+                    let domain = span_domain(iptr, idtype, ilen)?;
+                    {
+                        let prog = p.program.bind(py).borrow();
+                        prog.execute_core(py, domain, p.mats.clone(), None)?;
+                    }
+                    p.t_buffer.push(t);
+                    for si in 0..p.rec_scratches.len() {
+                        let (sptr, sdtype, slen) = p.rec_scratches[si];
+                        for j in 0..slen {
+                            let v = read_value(sptr, sdtype, j);
+                            p.rec_buffers[si].push(v);
+                        }
+                    }
+                }
+                SpanTemplate::SpikeMonitor => {
+                    let (ev_ptr, ev_dtype, ev_len) = p.ev.unwrap();
+                    let n_events = read_value(ev_ptr, ev_dtype, ev_len - 1).to_i64() as usize;
+                    let mut filtered: Vec<i64> = Vec::new();
+                    for j in 0..n_events {
+                        let idx = read_value(ev_ptr, ev_dtype, j).to_i64();
+                        if idx >= p.start && idx < p.stop {
+                            filtered.push(idx);
+                        }
+                    }
+                    let n = filtered.len();
+                    {
+                        // The compiled program loads domain indices at
+                        // the eventspace dtype's stride, so the filtered
+                        // buffer must be built in that dtype (per-op
+                        // dispatch gets this from the events array).
+                        let prog = p.program.bind(py).borrow();
+                        match ev_dtype {
+                            DType::I32 => {
+                                let f: Vec<i32> =
+                                    filtered.iter().map(|&x| x as i32).collect();
+                                prog.execute_core(
+                                    py,
+                                    Domain::I32(f.as_ptr(), f.len()),
+                                    p.mats.clone(),
+                                    None,
+                                )?;
+                            }
+                            DType::I64 => {
+                                prog.execute_core(
+                                    py,
+                                    Domain::I64(filtered.as_ptr(), n),
+                                    p.mats.clone(),
+                                    None,
+                                )?;
+                            }
+                            _ => {
+                                return Err(pyo3::exceptions::PyValueError::new_err(
+                                    "span eventspace must be int32 or int64",
+                                ))
+                            }
+                        }
+                    }
+                    if let Some((cptr, cdtype)) = p.count {
+                        for &idx in &filtered {
+                            let slot = (idx - p.start) as usize;
+                            let cur = read_value(cptr, cdtype, slot).to_i64();
+                            write_value(cptr, cdtype, slot, Value::I(cur + 1));
+                        }
+                    }
+                    for &idx in &filtered {
+                        p.spike_i.push(idx);
+                        p.spike_t.push(t);
+                    }
+                    for si in 0..p.rec_scratches.len() {
+                        let (sptr, sdtype, _) = p.rec_scratches[si];
+                        for pos in 0..n {
+                            let v = read_value(sptr, sdtype, pos);
+                            p.spike_rec_buffers[si].push(v);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_statemonitors(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<(Py<PyAny>, Vec<Py<PyAny>>)>> {
+        let mut out = Vec::new();
+        for p in &mut self.participants {
+            if p.template == SpanTemplate::StateMonitor {
+                let t_arr = PyArray1::from_vec(py, std::mem::take(&mut p.t_buffer))
+                    .into_any()
+                    .unbind();
+                let mut recs = Vec::new();
+                for (si, buf) in p.rec_buffers.iter_mut().enumerate() {
+                    let dtype = p.rec_scratches[si].1;
+                    recs.push(values_to_array(py, &std::mem::take(buf), dtype));
+                }
+                out.push((t_arr, recs));
+            }
+        }
+        Ok(out)
+    }
+
+    fn take_spikemonitors(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>, Vec<Py<PyAny>>)>> {
+        let mut out = Vec::new();
+        for p in &mut self.participants {
+            if p.template == SpanTemplate::SpikeMonitor {
+                let i_arr = PyArray1::from_vec(py, std::mem::take(&mut p.spike_i))
+                    .into_any()
+                    .unbind();
+                let t_arr = PyArray1::from_vec(py, std::mem::take(&mut p.spike_t))
+                    .into_any()
+                    .unbind();
+                let mut recs = Vec::new();
+                for (si, buf) in p.spike_rec_buffers.iter_mut().enumerate() {
+                    let dtype = p.rec_scratches[si].1;
+                    recs.push(values_to_array(py, &std::mem::take(buf), dtype));
+                }
+                out.push((i_arr, t_arr, recs));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2960,5 +3337,6 @@ impl Program {
 fn _rustrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_program, m)?)?;
     m.add_class::<Program>()?;
+    m.add_class::<SpanSession>()?;
     Ok(())
 }

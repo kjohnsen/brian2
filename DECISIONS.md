@@ -223,6 +223,47 @@ monitor appends and clock/eventspace handling into Rust), then
 single-pass per-synapse JIT loops for milestone 2, then revisit
 explicit F64X2 SIMD and default-on parallelism.
 
+## Milestone: Rust-owned timestep spans
+
+When every active operation in a network is a Rust operation on a single
+`Clock` with a supported template (stateupdate, threshold, reset,
+statemonitor, spikemonitor) and the default `BrianObject.run`, a
+`SpanSession` in Rust owns the timestep loop: the first-scheduled Rust
+code object ("leader") calls `run_step(tick)` once per step and Rust
+executes all participants in schedule order; the other participants
+no-op for that tick (proxy-aware leader equality — code objects are
+weakref proxies, so identity checks fail). Monitor recordings
+accumulate in Rust buffers and flush into the device arrays at segment
+end (or when a span is abandoned mid-run). Any eligibility doubt —
+multiple clocks, non-Rust or Python operations, unsupported templates —
+drops the whole span to per-op dispatch; there is no partial span.
+`BRIAN_RUST_NO_SPAN=1` disables spans entirely (bench A/Bs and a user
+kill switch). Sessions are built from a `network_before_run` hook on
+the `RuntimeDevice` class, prepared lazily so first-segment behaviour
+is covered.
+
+One load-bearing detail: compiled programs load domain indices at the
+eventspace dtype's stride, so span execution must build its filtered
+event buffer in that dtype (i32 eventspaces are the norm). Hardcoding
+i64 filtered buffers made the i32-compiled JIT read alternating
+low/high halves — correct values at even positions, neuron 0 at odd
+ones — while spike counts and times stayed right. Per-op dispatch never
+had this bug because it passes the eventspace array itself.
+
+A/B (same model, span on vs `BRIAN_RUST_NO_SPAN=1`, 200 ms segments):
+N=100 0.079s vs 0.119s (1.5×), N=1000 0.095s vs 0.152s (1.6×),
+N=10000 0.282s vs 0.342s (1.2×). Compute-bound large-N is unchanged, as
+expected — spans remove Python dispatch, not arithmetic. All 13 parity
+tests pass with spans active; profiling attribution will charge the
+whole tick to the leader operation (accepted).
+
+Deferred (decided after milestone 2): a direct AST-to-typed-SSA
+Cranelift translator with one shared JIT module, replacing the
+bytecode intermediate. Kept on the roadmap because the bytecode layer
+still earns its keep for the scalar-VM fallback, the parallel and span
+dispatch paths, and debuggability; synapses (milestone 2) come first
+on the existing intermediate.
+
 ## Build and run
 
 ```sh
