@@ -161,6 +161,38 @@ and short-circuit/random-heavy code paths. Set
 The columnar engine remains as fallback and for future synapse work,
 where gather/scatter may favour it.
 
+## Milestone: parallel JIT execution
+
+Vector programs that are provably chunk-safe (no `rand()`/`randn()` calls,
+no scalar-array stores, no stores through index arrays) run over disjoint
+range-domain chunks on a small spin-then-park thread pool when the domain
+has at least 16,384 elements. Each chunk gets its own temp buffers seeded
+from the scalar program's outcome, a `pos_offset` JIT parameter shifts
+range indices and materialize writes, and results are bit-identical to
+sequential execution (a 30k-neuron test pins this against strict Cython).
+The pool publishes jobs lock-free via a release/acquire generation
+counter — a mutex-based dispatch measured ~300 µs/op of wake-up
+serialization, rayon was similar, while the lock-free pool dispatches in
+microseconds and stays hot between timesteps. Random programs and
+event/index domains stay sequential, preserving draw order exactly.
+Python-side run glue also caches per-segment constants (eventspace,
+index arrays, group scalars) so they are not refetched every timestep.
+
+Results on this machine (10 physical cores; `-march=native` Cython):
+
+* `dev/bench_rust_target.py`, N=100000/20 ms steady: rust **0.138 s** vs
+  numpy 0.207 s vs Cython 0.096 s — parallel JIT beats numpy and closes
+  most of the gap to Cython; at 32k–50k neurons (100 ms runs) rust runs
+  0.19 s vs numpy 0.30–0.42 s.
+* N=10000 steady is overhead-bound (per-timestep Python scheduling plus
+  per-operation dispatch is ~0.1 s of the 0.24 s total, shared in kind
+  with the other targets): rust 0.244 s vs numpy 0.226 s vs Cython
+  0.113 s. Per-core kernels remain scalar (Cranelift has no usable
+  >128-bit vectors), so small-network steady state still trails Cython;
+  parallelism is what overtakes it as N grows.
+* Parity: 11/11 tests bit-exact vs strict Cython, including the new
+  large-N parallel case (repeated runs stable).
+
 ## Build and run
 
 ```sh
@@ -180,6 +212,6 @@ b2.prefs.codegen.target = "rust"
 ```
 
 Tests: `python -m pytest brian2/tests/test_rust_target.py -v`
-(10 tests: bit-exactness vs strict Cython for deterministic, stochastic,
+(11 tests: bit-exactness vs strict Cython for deterministic, stochastic, parallel,
 RK4/exponential-Euler, TimedArray, subgroup cases; ULP agreement vs default
 Cython; per-operation fallback). Benchmarks: `python dev/bench_rust_target.py`.

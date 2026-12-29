@@ -855,6 +855,7 @@ class RustCodeObject(CodeObject):
         self._scratches = {}
         self._materialize = []
         self._materialize_spec = []
+        self._cache = {}
         self._setup_materialize(built)
         self._program = ext.compile_program(
             built.scalar_prog,
@@ -922,12 +923,34 @@ class RustCodeObject(CodeObject):
             return var.get_value()
         return np.asarray(self.device.get_value(var))[0]
 
+    # -- per-run caches -----------------------------------------------------
+    # Arrays/scalars that cannot change during a run segment (eventspace,
+    # index arrays, group sizes) are fetched once per segment instead of
+    # on every timestep; the cache is cleared on before_run. Time-varying
+    # scalars (t, _clock_t) and growable monitor arrays are never cached.
+    def _cached_array(self, key, varname):
+        arr = self._cache.get(key)
+        if arr is None:
+            arr = np.asarray(self.device.get_value(self.variables[varname]))
+            self._cache[key] = arr
+        return arr
+
+    def _cached_scalar(self, varname):
+        key = ("scalar", varname)
+        if key not in self._cache:
+            self._cache[key] = self._scalar_value(varname)
+        return self._cache[key]
+
     def _domain_n(self):
-        return int(self._scalar_value("N"))
+        return int(self._cached_scalar("N"))
 
     def _eventspace(self):
-        var = self._template_kwds["eventspace_variable"]
-        return np.asarray(self.device.get_value(var))
+        arr = self._cache.get("eventspace")
+        if arr is None:
+            var = self._template_kwds["eventspace_variable"]
+            arr = np.asarray(self.device.get_value(var))
+            self._cache["eventspace"] = arr
+        return arr
 
     def compile_block(self, block):
         return None
@@ -937,6 +960,9 @@ class RustCodeObject(CodeObject):
 
     # -- execution ------------------------------------------------------------
     def run_block(self, block):
+        if block == "before_run":
+            self._cache.clear()
+            return None
         if block == "after_run":
             if self.template_name == "threshold":
                 self._eventspace()[-1] = 0
@@ -966,11 +992,9 @@ class RustCodeObject(CodeObject):
         eventspace[: len(events)] = events.astype(eventspace.dtype, copy=False)
         eventspace[-1] = len(events)
         if self._template_kwds.get("_uses_refractory"):
-            not_refractory = np.asarray(
-                self.device.get_value(self.variables["not_refractory"])
-            )
+            not_refractory = self._cached_array("not_refractory", "not_refractory")
             not_refractory[events] = False
-            lastspike = np.asarray(self.device.get_value(self.variables["lastspike"]))
+            lastspike = self._cached_array("lastspike", "lastspike")
             lastspike[events] = self._scalar_value("t")
 
     def _run_statemonitor(self):
@@ -978,7 +1002,7 @@ class RustCodeObject(CodeObject):
         t_var = self.variables["t"]
         dyn_t = self.device.get_value(t_var, access_data=False)
         owner.resize(len(dyn_t) + 1)
-        indices = np.asarray(self.device.get_value(self.variables["_indices"]))
+        indices = self._cached_array("_indices", "_indices")
         self._program.execute(0, indices, self._materialize)
         t_data = np.asarray(self.device.get_value(t_var))
         t_data[-1] = self._scalar_value("_clock_t")
@@ -993,23 +1017,23 @@ class RustCodeObject(CodeObject):
         if n_events == 0:
             return
         events = eventspace[:n_events]
-        start = int(self._scalar_value("_source_start"))
-        stop = int(self._scalar_value("_source_stop"))
-        if start != 0 or stop != int(self._scalar_value("_source_N")):
+        start = int(self._cached_scalar("_source_start"))
+        stop = int(self._cached_scalar("_source_stop"))
+        if start != 0 or stop != int(self._cached_scalar("_source_N")):
             events = events[(events >= start) & (events < stop)]
             n_events = len(events)
             if n_events == 0:
                 return
-        curlen = int(self._scalar_value("N"))
+        curlen = int(self._cached_array("N_array", "N")[0])
         newlen = curlen + n_events
         self.owner.resize(newlen)
-        np.asarray(self.device.get_value(self.variables["N"]))[0] = newlen
+        self._cached_array("N_array", "N")[0] = newlen
         self._program.execute(0, events, self._materialize)
         for name, scratch in self._scratches.items():
             varname = name[len("_to_record_"):]
             dyn = np.asarray(self.device.get_value(self.variables[varname]))
             dyn[curlen:newlen] = scratch[:n_events]
-        count = np.asarray(self.device.get_value(self.variables["count"]))
+        count = self._cached_array("count", "count")
         count[events - start] += 1
 
 

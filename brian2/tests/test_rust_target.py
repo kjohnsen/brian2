@@ -256,6 +256,34 @@ def test_unsupported_function_falls_back_per_operation():
     assert np.all(rs == 10)  # run_regularly ticked every 10 ms for 100 ms
 
 
+@requires_strict_cython
+def test_large_n_parallel_bit_exact():
+    # N above the parallel-dispatch threshold: disjoint domain chunks run
+    # on worker threads; results must stay bit-identical to Cython.
+    def build(target_name, strict=False):
+        with target(target_name, strict=strict):
+            G = b2.NeuronGroup(
+                30000,
+                "dv/dt = (-v + 2.0)/(10*ms) : 1",
+                threshold="v>1.5",
+                reset="v=0",
+                refractory=5 * ms,
+            )
+            G.v = np.linspace(0, 2, 30000)
+            M = b2.SpikeMonitor(G)
+            S = b2.StateMonitor(G, "v", record=[0, 12345, 29999])
+            net = b2.Network(G, M, S)
+            net.run(100 * ms)
+            return np.asarray(M.i), np.asarray(M.t), np.asarray(S.v)
+
+    ri, rt, rv = build("rust")
+    ci, ct, cv = build("cython", strict=True)
+    assert len(ri) > 0
+    assert np.array_equal(ri, ci)
+    assert np.array_equal(rt, ct)
+    assert np.array_equal(rv, cv)
+
+
 def test_synapses_fall_back_and_still_match_numpy():
     # Synapses are milestone 2: until then their operations fall back to
     # numpy per operation, while neuron operations run on the VM.

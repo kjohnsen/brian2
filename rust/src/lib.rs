@@ -301,6 +301,9 @@ struct Program {
     mat_dtypes: Vec<Option<DType>>,
     jit_scalar: Option<JitCompiled>,
     jit_vector: Option<JitCompiled>,
+    // True when the vector program may run on disjoint domain chunks in
+    // parallel (see prog_parallel_ok and the Range-spec/domain checks).
+    vector_parallel_ok: bool,
 }
 
 fn decode_instrs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Instr>> {
@@ -614,6 +617,9 @@ fn compile_program(
     } else {
         None
     };
+    let vector_parallel_ok = jit_vector.is_some()
+        && spec_v == DomainSpec::Range
+        && prog_parallel_ok(&vector_prog_v, &slots_v);
     Ok(Program {
         scalar_prog: scalar_prog_v,
         vector_prog: vector_prog_v,
@@ -631,6 +637,7 @@ fn compile_program(
         mat_dtypes: mat_dtypes_v,
         jit_scalar,
         jit_vector,
+        vector_parallel_ok,
     })
 }
 
@@ -2390,8 +2397,19 @@ impl Program {
             Domain::I32(p, _) => *p as i64,
             Domain::I64(p, _) => *p as i64,
         };
+        let rand_state = &self.rand as *const RandState as i64;
         if let Some(jit) = scalar_jit {
-            self.call_jit(jit, 1, &slot_ptrs, &mut ftemps, &mut itemps, domain_ptr, &mat_ptrs);
+            call_jit_addr(
+                jit.func_addr,
+                rand_state,
+                1,
+                0,
+                &slot_ptrs,
+                &mut ftemps,
+                &mut itemps,
+                domain_ptr,
+                &mat_ptrs,
+            );
         } else {
             self.run_prog(&self.scalar_prog, &mut state, py, true)?;
         }
@@ -2399,8 +2417,26 @@ impl Program {
             if scalar_jit.is_none() {
                 self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
             }
-            let n = state.domain.len() as i64;
-            self.call_jit(jit, n, &slot_ptrs, &mut ftemps, &mut itemps, domain_ptr, &mat_ptrs);
+            let n = state.domain.len();
+            if self.vector_parallel_ok
+                && state.domain_is_range
+                && n >= PAR_MIN
+                && cached_parallelism() > 1
+            {
+                self.run_jit_parallel(jit, n as i64, &slot_ptrs, &ftemps, &itemps, &mat_ptrs);
+            } else {
+                call_jit_addr(
+                    jit.func_addr,
+                    rand_state,
+                    n as i64,
+                    0,
+                    &slot_ptrs,
+                    &mut ftemps,
+                    &mut itemps,
+                    domain_ptr,
+                    &mat_ptrs,
+                );
+            }
             return Ok(());
         }
         if scalar_jit.is_some() {
@@ -2442,7 +2478,12 @@ impl Program {
 // Translates the scalar/vector bytecode programs into a single native
 // per-element loop function:
 //
-//   fn(len, slot_ptrs, ftemps, itemps, domain_ptr, rand_state, mat_ptrs)
+//   fn(len, slot_ptrs, ftemps, itemps, domain_ptr, rand_state, mat_ptrs,
+//      pos_offset)
+//
+// `pos_offset` shifts range-domain positions and materialize indices so
+// disjoint chunks of one program can run concurrently on separate
+// threads with per-thread temp buffers.
 //
 // all parameters i64 (pointers passed as integers). Temp slots live in
 // per-execute f64/i64 buffer arrays indexed by slot; materialized temps
@@ -2769,6 +2810,7 @@ struct Translator<'a, 'b> {
     p_domain: IrValue,
     p_rand: IrValue,
     p_mat_ptrs: IrValue,
+    p_offset: IrValue,
     pos: IrValue,
     stack: Vec<(IrValue, Ty)>,
     temp_tys: Vec<Option<Ty>>,
@@ -2793,7 +2835,11 @@ impl<'a, 'b> Translator<'a, 'b> {
 
     fn domain_value(&mut self) -> Result<IrValue, String> {
         Ok(match self.spec {
-            DomainSpec::Range => self.pos,
+            DomainSpec::Range => {
+                let pos = self.pos;
+                let off = self.p_offset;
+                self.bcx.ins().iadd(pos, off)
+            }
             DomainSpec::I32 => {
                 let base = self.p_domain;
                 let pos = self.pos;
@@ -3015,8 +3061,10 @@ impl<'a, 'b> Translator<'a, 'b> {
                     self.bcx.ins().brif(has, body, &[], join, &[]);
                     self.bcx.switch_to_block(body);
                     let pos = self.pos;
+                    let poff = self.p_offset;
+                    let gpos = self.bcx.ins().iadd(pos, poff);
                     let sz = self.iconst(dtype_elem_size(mdt));
-                    let off = self.bcx.ins().imul(pos, sz);
+                    let off = self.bcx.ins().imul(gpos, sz);
                     let addr = self.bcx.ins().iadd(mptr, off);
                     self.cast_store(addr, mdt, val)?;
                     self.bcx.ins().jump(join, &[]);
@@ -3315,7 +3363,7 @@ fn compile_jit_program(
     let mut module = JITModule::new(builder);
 
     let mut sig = module.make_signature();
-    for _ in 0..7 {
+    for _ in 0..8 {
         sig.params.push(AbiParam::new(ctypes::I64));
     }
     let func_id = module
@@ -3404,6 +3452,7 @@ fn compile_jit_program(
         p_domain: params[4],
         p_rand: params[5],
         p_mat_ptrs: params[6],
+        p_offset: params[7],
         pos: params[1],
         stack: Vec::new(),
         temp_tys: Vec::new(),
@@ -3644,30 +3693,239 @@ fn compile_jit_program(
     })
 }
 
+/// Minimum domain length for parallel JIT execution. Below this the
+/// work per operation does not amortise dispatch latency.
+const PAR_MIN: usize = 16384;
+
+fn cached_parallelism() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_jit_addr(
+    func_addr: usize,
+    rand_state: i64,
+    len: i64,
+    pos_offset: i64,
+    slot_ptrs: &[i64],
+    ftemps: &mut [f64],
+    itemps: &mut [i64],
+    domain_ptr: i64,
+    mat_ptrs: &[i64],
+) {
+    let f: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) =
+        unsafe { std::mem::transmute(func_addr) };
+    unsafe {
+        f(
+            len,
+            slot_ptrs.as_ptr() as i64,
+            ftemps.as_mut_ptr() as i64,
+            itemps.as_mut_ptr() as i64,
+            domain_ptr,
+            rand_state,
+            mat_ptrs.as_ptr() as i64,
+            pos_offset,
+        )
+    }
+}
+
+/// Whether the vector program may run concurrently over disjoint domain
+/// chunks: no random draws (order-sensitive), no scalar-array stores
+/// (cross-element races), and no stores through index arrays (positions
+/// may alias). Temp-slot stores and materialized-temp writes are
+/// per-position and safe; every other slot access is read-only or
+/// position-disjoint for range domains.
+fn prog_parallel_ok(prog: &[Instr], slots: &[Slot]) -> bool {
+    for instr in prog {
+        match instr {
+            Instr::Call { func, .. } if *func == 20 || *func == 21 => return false,
+            Instr::Store { slot, .. } | Instr::StoreOp { slot, .. } => match &slots[*slot] {
+                Slot::ScalarArray { .. } => return false,
+                Slot::Array { index_slot, .. } if *index_slot >= 0 => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A spin-then-park thread pool for parallel JIT execution. Workers
+/// busy-wait briefly between timesteps (so back-to-back dispatches have
+/// near-zero wake latency) and park during longer Python phases. The
+/// pool is created lazily on first parallel dispatch and lives for the
+/// process lifetime; there is no shutdown path (workers are detached).
+struct ParJob {
+    func_addr: usize,
+    rand_state: i64,
+    slot_ptrs: std::sync::Arc<Vec<i64>>,
+    mat_ptrs: std::sync::Arc<Vec<i64>>,
+    seed_f: std::sync::Arc<Vec<f64>>,
+    seed_i: std::sync::Arc<Vec<i64>>,
+    ranges: Vec<(i64, i64)>, // per worker; caller takes ranges[workers]
+}
+
+struct Pool {
+    gen: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicUsize,
+    // Written by the dispatching thread before the Release bump of
+    // `gen`, read by workers after an Acquire load observes the new
+    // generation; overwritten only after every worker reported done.
+    // This lock-free publication avoids a mutex collision chain when
+    // all workers wake simultaneously.
+    job: std::cell::UnsafeCell<Option<ParJob>>,
+    handles: std::sync::Mutex<Vec<std::thread::Thread>>,
+    workers: usize,
+}
+
+// SAFETY: `job` is only written by the dispatching thread under the
+// release/acquire protocol on `gen` described above.
+unsafe impl Sync for Pool {}
+
+fn par_pool() -> &'static std::sync::Arc<Pool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<Pool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let nworkers = cached_parallelism().saturating_sub(1);
+        let pool = std::sync::Arc::new(Pool {
+            gen: std::sync::atomic::AtomicU64::new(0),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            job: std::cell::UnsafeCell::new(None),
+            handles: std::sync::Mutex::new(Vec::new()),
+            workers: nworkers,
+        });
+        for idx in 0..nworkers {
+            let p = pool.clone();
+            let h = std::thread::spawn(move || pool_worker(p, idx));
+            pool.handles.lock().unwrap().push(h.thread().clone());
+        }
+        pool
+    })
+}
+
+fn pool_worker(pool: std::sync::Arc<Pool>, idx: usize) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let mut seen = 0u64;
+    loop {
+        let g = pool.gen.load(Acquire);
+        if g != seen {
+            seen = g;
+            // SAFETY: the dispatching thread wrote the job before the
+            // Release bump of `gen` that we just observed with Acquire,
+            // and it does not overwrite it until we report done.
+            let job = unsafe {
+                (*pool.job.get()).as_ref().map(|j| {
+                    (
+                        j.func_addr,
+                        j.rand_state,
+                        j.slot_ptrs.clone(),
+                        j.mat_ptrs.clone(),
+                        j.seed_f.clone(),
+                        j.seed_i.clone(),
+                        j.ranges.get(idx).copied(),
+                    )
+                })
+            };
+            if let Some((fa, rs, sp, mp, sf, si, range)) = job {
+                if let Some((start, len)) = range {
+                    let mut ft = (*sf).clone();
+                    let mut it = (*si).clone();
+                    call_jit_addr(fa, rs, len, start, &sp, &mut ft, &mut it, 0, &mp);
+                }
+            }
+            // Every worker acknowledges every generation after reading
+            // the job fields, so the dispatcher never overwrites the
+            // job while a worker could still be reading it.
+            pool.done.fetch_add(1, Release);
+            continue;
+        }
+        // Idle: spin briefly (covers inter-timestep Python gaps), then park.
+        for _ in 0..2000 {
+            std::hint::spin_loop();
+            if pool.gen.load(Relaxed) != seen {
+                break;
+            }
+        }
+        if pool.gen.load(Acquire) == seen {
+            std::thread::park();
+        }
+    }
+}
+
 impl Program {
-    #[allow(clippy::too_many_arguments)]
-    fn call_jit(
+    /// Run the vector JIT function over disjoint range chunks in
+    /// parallel, each with its own temp buffers seeded from the scalar
+    /// program's outcome. Caller guarantees `prog_parallel_ok`, a range
+    /// domain, and a `DomainSpec::Range` program.
+    fn run_jit_parallel(
         &self,
         jit: &JitCompiled,
-        len: i64,
+        n: i64,
         slot_ptrs: &[i64],
-        ftemps: &mut [f64],
-        itemps: &mut [i64],
-        domain_ptr: i64,
+        seed_f: &[f64],
+        seed_i: &[i64],
         mat_ptrs: &[i64],
     ) {
-        let f: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64) =
-            unsafe { std::mem::transmute(jit.func_addr) };
-        unsafe {
-            f(
-                len,
-                slot_ptrs.as_ptr() as i64,
-                ftemps.as_mut_ptr() as i64,
-                itemps.as_mut_ptr() as i64,
-                domain_ptr,
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let pool = par_pool();
+        let nworkers = pool.workers as i64;
+        let parts = nworkers + 1;
+        let chunk = (n + parts - 1) / parts;
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut start = 0i64;
+        while start < n {
+            let len = chunk.min(n - start);
+            ranges.push((start, len));
+            start += len;
+        }
+        let active_workers = pool.workers;
+        let main_range = ranges.get(pool.workers).copied();
+        {
+            // SAFETY: previous generation's workers have all reported
+            // done (observed below on the previous dispatch), and the
+            // Release bump of `gen` after this write publishes it.
+            let inner = unsafe { &mut *pool.job.get() };
+            *inner = Some(ParJob {
+                func_addr: jit.func_addr,
+                rand_state: &self.rand as *const RandState as i64,
+                slot_ptrs: std::sync::Arc::new(slot_ptrs.to_vec()),
+                mat_ptrs: std::sync::Arc::new(mat_ptrs.to_vec()),
+                seed_f: std::sync::Arc::new(seed_f.to_vec()),
+                seed_i: std::sync::Arc::new(seed_i.to_vec()),
+                ranges,
+            });
+        }
+        pool.done.store(0, Release);
+        pool.gen.fetch_add(1, Release);
+        for h in pool.handles.lock().unwrap().iter() {
+            h.unpark();
+        }
+        if let Some((start, len)) = main_range {
+            let mut ft = seed_f.to_vec();
+            let mut it = seed_i.to_vec();
+            call_jit_addr(
+                jit.func_addr,
                 &self.rand as *const RandState as i64,
-                mat_ptrs.as_ptr() as i64,
-            )
+                len,
+                start,
+                slot_ptrs,
+                &mut ft,
+                &mut it,
+                0,
+                mat_ptrs,
+            );
+        }
+        let mut spins = 0u32;
+        while pool.done.load(Acquire) < active_workers {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins % 100000 == 0 {
+                std::thread::yield_now();
+            }
         }
     }
 
