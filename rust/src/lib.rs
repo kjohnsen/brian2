@@ -2216,14 +2216,56 @@ impl Program {
                 self.run_prog(&self.scalar_prog, &mut state, py, true)?;
                 self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
             }
-            self.run_jit_parallel(
-                self.ir_vector.unwrap(),
-                n_dom as i64,
-                &slot_ptrs,
-                &ftemps,
-                &itemps,
-                &mat_ptrs,
-            )?;
+            if let Some(avx_addr) = self.avx_addr {
+                // Parallel AVX: lane-aligned chunks of the AVX kernel
+                // (same ABI/pos_offset), lane-layout seed buffers;
+                // the <lanes remainder runs the scalar IR kernel.
+                if self.ir_scalar.is_some() {
+                    // Scalar phase wrote only the scalar buffers;
+                    // publish them into ExecState for the lanes sync.
+                    self.sync_buffers_to_state(&ftemps, &itemps, &mut state);
+                }
+                let lanes = self.avx_lanes;
+                let mut favx = vec![0.0f64; (nslots + 2) * lanes];
+                let mut iax = vec![0i64; (nslots + 2) * lanes];
+                self.sync_state_to_buffers_lanes(&state, &mut favx, &mut iax, lanes);
+                let n_aligned = (n_dom & !(lanes - 1)) as i64;
+                self.run_jit_parallel(
+                    avx_addr,
+                    n_aligned,
+                    &slot_ptrs,
+                    &favx,
+                    &iax,
+                    &mat_ptrs,
+                    lanes as i64,
+                )?;
+                if (n_dom as i64) > n_aligned {
+                    if let Some(sa) = self.ir_vector {
+                        call_jit_addr(
+                            sa,
+                            rand_state,
+                            (n_dom as i64) - n_aligned,
+                            n_aligned,
+                            &slot_ptrs,
+                            &mut ftemps,
+                            &mut itemps,
+                            domain_ptr,
+                            &mat_ptrs,
+                        );
+                        draw_error_check()?;
+                    }
+                }
+            } else {
+                self.run_jit_parallel(
+                    self.ir_vector.unwrap(),
+                    n_dom as i64,
+                    &slot_ptrs,
+                    &ftemps,
+                    &itemps,
+                    &mat_ptrs,
+                    1,
+                )?;
+            }
         } else if use_ir {
             if let Some(addr) = self.ir_scalar {
                 call_jit_addr(
@@ -2290,13 +2332,18 @@ impl Program {
 // A SpanSession runs one full timestep's worth of Rust operations (in
 // schedule order) per `run_step` call, accumulating monitor recordings
 // in Rust buffers that Python flushes into the device arrays at the end
-// of the run segment. Built by the Python side only for networks where
-// every active operation is a Rust operation on a single Clock.
+// of the run segment. The Python side builds one session per maximal
+// contiguous segment of Rust operations on a single Clock (partial
+// spans), fusing adjacent stateupdate+threshold pairs into a single
+// participant (`fused_su_thr`, executed like Threshold: the kernel
+// computes the state update and the threshold condition in one pass,
+// then compaction runs as for a standalone thresholder).
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanTemplate {
     StateUpdate,
     Threshold,
+    FusedSuThr,
     Reset,
     StateMonitor,
     SpikeMonitor,
@@ -2427,6 +2474,7 @@ impl SpanSession {
             let template = match template_name.as_str() {
                 "stateupdate" => SpanTemplate::StateUpdate,
                 "threshold" => SpanTemplate::Threshold,
+                "fused_su_thr" => SpanTemplate::FusedSuThr,
                 "reset" => SpanTemplate::Reset,
                 "statemonitor" => SpanTemplate::StateMonitor,
                 "spikemonitor" => SpanTemplate::SpikeMonitor,
@@ -2508,7 +2556,7 @@ impl SpanSession {
                     let prog = p.program.bind(py).borrow();
                     prog.execute_core(py, Domain::Range(p.domain_n), p.mats.clone(), None)?;
                 }
-                SpanTemplate::Threshold => {
+                SpanTemplate::Threshold | SpanTemplate::FusedSuThr => {
                     let (ev_ptr, ev_dtype, ev_len) = p.ev.unwrap();
                     let (cond_ptr, cond_dtype, cond_len) = p.cond.unwrap();
                     let compact = CompactInfo {
@@ -3980,12 +4028,18 @@ impl Program {
         seed_f: &[f64],
         seed_i: &[i64],
         mat_ptrs: &[i64],
+        align: i64,
     ) -> PyResult<()> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let pool = par_pool();
         let nworkers = pool.workers as i64;
         let parts = nworkers + 1;
-        let chunk = (n + parts - 1) / parts;
+        let mut chunk = (n + parts - 1) / parts;
+        if align > 1 {
+            // Lane-aligned chunk boundaries (AVX kernels require
+            // per-chunk lengths that are multiples of the lane count).
+            chunk = ((chunk + align - 1) / align) * align;
+        }
         let mut ranges: Vec<(i64, i64)> = Vec::new();
         let mut start = 0i64;
         while start < n {

@@ -1279,8 +1279,37 @@ impl<'a> Emit<'a> {
                 self.mul_pd(c, c, dt.0)?;
                 self.add_pd(t.0, t.0, c)?;
                 self.release(c);
-                self.div_pd(t.0, t.0, dt.0)?;
-                self.release(dt.0);
+                if crate::fastmath_enabled() {
+                    // Fast-math: (t + eps) * recip(dt) with the scalar
+                    // reciprocal formed once per chunk iteration
+                    // (dt is a broadcast scalar; lane 0 holds it).
+                    // divpd throughput dominates this arm otherwise.
+                    let dtw = self.writable(dt.0)?;
+                    let fscr = (self.slots.len() * self.lanes * 8) as i64;
+                    self.store_vec(r12 + fscr, dtw)?;
+                    cv(self.asm.mov(rax, r12 + fscr))?;
+                    let tt = self.alloc_xmm()?;
+                    cv(self.asm.vmovq(xr(tt), rax))?;
+                    let one = self.alloc_xmm()?;
+                    self.const_f64(one, 1.0)?;
+                    // tt = 1.0 / dt (dest, src1=one, src2=dt).
+                    cv(self.asm.vdivsd(xr(tt), xr(one), xr(tt)))?;
+                    self.release(one);
+                    if self.avx512 {
+                        cv(self.asm.vbroadcastsd(zr(dtw), xr(tt)))?;
+                    } else {
+                        cv(self.asm.vbroadcastsd(yr(dtw), xr(tt)))?;
+                    }
+                    self.release(tt);
+                    self.mul_pd(t.0, t.0, dtw)?;
+                    self.release(dt.0);
+                    if dtw != dt.0 {
+                        self.release(dtw);
+                    }
+                } else {
+                    self.div_pd(t.0, t.0, dt.0)?;
+                    self.release(dt.0);
+                }
                 // Saturate like Cranelift's fcvt_to_sint_sat: clamp
                 // to [-2^63, 2^63-1024] (largest double below 2^63)
                 // so inf/huge quotients convert instead of yielding
@@ -1848,7 +1877,13 @@ pub fn compile_avx(
         return None;
     }
     let bytes = match e.asm.assemble(0) {
-        Ok(b) => b,
+        Ok(b) => {
+            if let Ok(p) = std::env::var("BRIAN_RUST_DUMP_AVX") {
+                let _ = std::fs::write(format!("{p}.{}", b.len()), &b);
+                eprintln!("brian2-rustrt: AVX dump {} bytes -> {}.{}", b.len(), p, b.len());
+            }
+            b
+        }
         Err(err) => {
             if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
                 eprintln!("brian2-rustrt: AVX declined: assemble {err:?}");

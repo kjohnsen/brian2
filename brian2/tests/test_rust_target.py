@@ -624,6 +624,60 @@ def test_fastmath_exp_close_to_strict(monkeypatch):
     assert rel.max() < 1e-12
 
 
+def test_partial_span_network_operation(monkeypatch):
+    # A network_operation breakpoint must not disable span sessions
+    # for the whole network: Rust segments on either side keep
+    # spanning, and the callback observes monitor state flushed
+    # through the previous tick (identical to per-op execution).
+    def build():
+        with target("rust"):
+            from brian2.devices.device import get_device
+
+            seen = []
+            G = b2.NeuronGroup(
+                50,
+                "dv/dt = (2.0 - v)/(10*ms) : 1",
+                threshold="v>1.5",
+                reset="v=0",
+                refractory=2 * ms,
+                method="euler",
+            )
+            G.v = np.linspace(0, 1.4, 50)
+            M = b2.SpikeMonitor(G)
+            SM = b2.StateMonitor(G, "v", record=[0, 1, 2])
+
+            @b2.network_operation(dt=1 * ms)
+            def probe(t):
+                seen.append(
+                    (
+                        float(t / ms),
+                        len(SM.t),
+                        int(np.asarray(M.N)),
+                        float(G.v[0]),
+                    )
+                )
+
+            net = b2.Network(G, M, SM, probe)
+            net.run(20 * ms)
+            engaged = bool(getattr(get_device(), "_rust_span_sessions", None))
+            return (
+                np.asarray(M.i).copy(),
+                np.asarray(M.t).copy(),
+                np.asarray(SM.v).copy(),
+                seen,
+                engaged,
+            )
+
+    pi, pt, pv, pseen, engaged = build()
+    assert engaged  # partial spans engaged despite the breakpoint
+    monkeypatch.setenv("BRIAN_RUST_NO_SPAN", "1")
+    ci, ct, cv, cseen, _ = build()
+    assert np.array_equal(pi, ci)
+    assert np.array_equal(pt, ct)
+    assert np.array_equal(pv, cv)
+    assert pseen == cseen
+
+
 def _recurrent_model(target_name, strict=False):
     with target(target_name, strict=strict):
         b2.seed(12345)

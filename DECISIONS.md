@@ -599,6 +599,47 @@ saturating clamp + convert, mirroring timestep). AVX compile
 panics are now reported under `BRIAN_RUST_JIT_DEBUG=1` instead of
 being swallowed silently.
 
+## Partial spans, SU+threshold fusion, parallel AVX
+
+Span sessions are no longer all-or-nothing. `_build_span_sessions`
+splits the schedule into maximal contiguous segments of eligible
+(main-clock, plain-run, Rust) objects; ineligible objects
+(`network_operation` callbacks, other clocks, fallback code
+objects) are breakpoints that keep per-op/Python execution. Each
+segment gets its own leader-driven `SpanSession`; a schedule
+violation abandons only that segment. Segment leaders flush all
+segments' monitor buffers (non-terminally) around breakpoint
+firing ticks — periods derived from breakpoint clock ratios
+(unknown ⇒ every tick) — so callbacks reading monitor arrays see
+data through the previous tick (and, for mid-schedule breakpoints,
+the current tick), bit-identical to per-op execution (covered by
+`test_partial_span_network_operation`).
+
+Adjacent (stateupdate, threshold) pairs for the same group are
+fused into one program with a shared slot table (span sessions
+only; declines on rand-bearing programs, falls back cleanly).
+Measured effect is small (state variables are cache-resident at
+benchmark sizes); kept for the traffic saving at large N.
+
+Parallel execution (`BRIAN_RUST_PARALLEL=1`, opt-in) now runs
+lane-aligned AVX chunks when an AVX kernel exists (scalar IR
+remainder), instead of scalar Cranelift chunks. Scaling is
+workload-dependent: HH at 50k neurons (exp-bound) scales 5.4x
+(4.01s -> 0.75s, beating Cython's 1.70s); canonical 1M LIF scales
+only ~1.5x (0.65s -> 0.46s per 20 ms) — serial compaction/reset
+and memory passes cap it. Head-to-head: cpp_standalone with
+OpenMP (10 threads) runs canonical 1M/200 ms in 1.9s vs our
+parallel ~5s (its generated loops fuse SU+threshold+reset into
+one pass with `-ffast-math`); serial standalone (~0.33s/20 ms)
+also leads our single-thread strict kernel (~0.65s/20 ms), mostly
+on memory passes. Closing that last gap needs reset fusion +
+parallel compaction/reset; deferred as high-complexity.
+
+Also fixed (found via the env-gated `BRIAN_RUST_DUMP_AVX` kernel
+dump hook): the FASTMATH timestep reciprocal divided dt by 1.0
+instead of computing 1/dt (vdivsd operand order) — refractory
+models silently froze `not_refractory` under FASTMATH.
+
 ## Build and run
 
 ```sh

@@ -1315,25 +1315,36 @@ class RustCodeObject(CodeObject):
                 self.owner.initialise_queue()
             return None
         if block == "after_run":
-            session = getattr(self.device, "_rust_span_session", None)
+            session = _session_for(self)
             if session is not None and (self is session.leader or self == session.leader):
-                _flush_span(session)
+                for s in session.all_sessions:
+                    _flush_span(s)
             if self.template_name == "threshold":
                 self._eventspace()[-1] = 0
             return None
         if block != "run":
             return None
-        session = getattr(self.device, "_rust_span_session", None)
+        session = _session_for(self)
         if session is not None and session.active:
             tick = int(session.timestep_arr[0])
             if tick == session.last_tick:
                 return None
             if (self is session.leader or self == session.leader) and tick == session.last_tick + 1:
+                fires = _breakpoint_fires(session, tick)
+                if fires:
+                    # A Python breakpoint may run later this tick and
+                    # read monitor arrays: publish rows through tick-1.
+                    _flush_all_sessions(session)
                 session.rust.run_step(tick)
                 session.last_tick = tick
+                if fires:
+                    # Also publish this tick's rows for breakpoints
+                    # scheduled after this segment.
+                    _flush_all_sessions(session)
                 return None
             # Schedule assumption violated (gap or non-leader first):
-            # flush buffered monitor rows, then use per-op dispatch.
+            # flush buffered monitor rows, then use per-op dispatch
+            # for this segment (sibling segments keep spanning).
             session.active = False
             _flush_span(session)
         template = self.template_name
@@ -1433,14 +1444,19 @@ class RustCodeObject(CodeObject):
 
 # -- Span sessions: Rust-owned timestep loop for eligible networks -------
 #
-# When every active operation in a network is a Rust operation on a
-# single Clock, the first-scheduled Rust code object ("leader") runs the
-# whole timestep inside Rust (`SpanSession.run_step`) instead of paying
-# per-operation Python dispatch; the remaining participants no-op for
-# that tick. Sessions are prepared from a device `network_before_run`
-# hook (installed lazily on first Rust code object creation) and are
-# dropped entirely (per-op dispatch) whenever eligibility cannot be
-# proven. Monitor recordings are buffered in Rust and flushed into the
+# Maximal contiguous stretches of Rust operations on a single Clock
+# run their whole timestep inside Rust (`SpanSession.run_step`,
+# driven by the segment's first-scheduled code object, its "leader")
+# instead of paying per-operation Python dispatch; the remaining
+# participants no-op for that tick. Non-Rust objects
+# (network_operation callbacks, other clocks, fallback code objects)
+# are breakpoints: the schedule is split into segments at each
+# breakpoint, breakpoints keep their normal Python/per-op execution,
+# and segment leaders flush buffered monitor rows around breakpoint
+# firing ticks so callbacks that read monitor arrays see up-to-date
+# data. Sessions are prepared from a device `network_before_run`
+# hook (installed lazily on first Rust code object creation).
+# Monitor recordings are buffered in Rust and flushed into the
 # device arrays at segment end (or when a span is abandoned mid-run).
 
 
@@ -1454,6 +1470,37 @@ class _SpanSession:
         self.flushed = False
         self.statemonitors = statemonitors  # [(codeobj, [varnames])]
         self.spikemonitors = spikemonitors  # [(codeobj, [varnames])]
+        # Partial spans: breakpoint (non-Rust) objects split the
+        # schedule into segments; `periods` holds each breakpoint's
+        # firing period in main-clock ticks (None = unknown/always),
+        # and `all_sessions` links sibling segments for flushing.
+        self.periods = []
+        self.all_sessions = [self]
+        self._codeobjs = []  # all participant code objects (builder-filled)
+
+
+def _session_for(codeobj):
+    device = codeobj.device
+    mapping = getattr(device, "_rust_span_sessions", None)
+    if mapping is not None:
+        return mapping.get(id(codeobj))
+    return getattr(device, "_rust_span_session", None)
+
+
+def _breakpoint_fires(session, tick):
+    for p in session.periods:
+        if p is None:
+            return True
+        r = tick % p
+        if r == 0 or r == p - 1:
+            return True
+    return False
+
+
+def _flush_all_sessions(session):
+    for s in session.all_sessions:
+        if s.active and not s.flushed:
+            _flush_span_buffers(s)
 
 
 def _participant_spec(codeobj):
@@ -1507,63 +1554,238 @@ def _participant_spec(codeobj):
     return spec, varnames
 
 
-def _build_span_session(network):
+def _obj_clock(obj):
+    return getattr(obj, "clock", None) or obj._clock
+
+
+def _breakpoint_period(obj, main_clock):
+    """Firing period of a breakpoint object in main-clock ticks
+    (None = flush conservatively on every tick)."""
+    bp_clock = _obj_clock(obj)
+    if bp_clock is main_clock:
+        return 1
+    try:
+        ratio = float(bp_clock.dt_) / float(main_clock.dt_)
+    except Exception:
+        return None
+    if ratio < 1.0:
+        return 1
+    p = int(round(ratio))
+    if p < 1 or abs(ratio - p) > 1e-9:
+        return None
+    return p
+
+
+def _try_fuse_su_thr(su_co, thr_co):
+    """Build a fused stateupdate+threshold program sharing one slot
+    table (span sessions only; per-op paths keep the individual
+    programs). Returns (program, materialize) or None to decline.
+
+    The fused vector program loads each state variable once per chunk
+    instead of once per operation — the same fusion cpp_standalone's
+    generated loops exploit. Only adjacent (SU, threshold) pairs for
+    the same group are fused, and only when neither side draws
+    randomness (the fused bytecode feeds the parallel rand guard)."""
+    try:
+        if su_co.variables.get("v") is None or (
+            su_co.variables.get("v") is not thr_co.variables.get("v")
+        ):
+            return None
+        for co in (su_co, thr_co):
+            for instr in co._built.vector_prog or []:
+                if instr and isinstance(instr[0], str) and "rand" in instr[0]:
+                    return None
+        variables = {**su_co.variables, **thr_co.variables}
+        indices = {**su_co.variable_indices, **thr_co.variable_indices}
+        cond_write = {}
+        for co in (su_co, thr_co):
+            gen = co.code.generator
+            if gen is not None:
+                cond_write.update(gen.get_conditional_write_vars())
+        builder = _Builder(variables, indices, cond_write, su_co.owner, su_co.device)
+        su_scalar = list(su_co.code.scalar_code.get(None) or [])
+        su_vector = list(su_co.code.vector_code.get(None) or [])
+        thr_scalar = list(thr_co.code.scalar_code.get(None) or [])
+        thr_vector = list(thr_co.code.vector_code.get(None) or [])
+        scalar_prog = builder.compile_statements(su_scalar + thr_scalar, True)
+        vector_prog = builder.compile_statements(su_vector + thr_vector, False)
+        try:
+            ir_scalar = builder.compile_statements_ir(su_scalar + thr_scalar, True)
+            ir_vector = builder.compile_statements_ir(su_vector + thr_vector, False)
+        except Exception:
+            return None
+        slots = builder.finalize_slots()
+        cond_slot = builder.slot_by_name.get("_cond")
+        if cond_slot is None:
+            return None
+        temp_types = builder.temp_types_list()
+        device = su_co.device
+        program = _load_extension().compile_program(
+            scalar_prog,
+            vector_prog,
+            slots,
+            temp_types,
+            "range",
+            [(cond_slot, _dtype_tag(thr_co.variables["_cond"].dtype))],
+            device.rand_buffer,
+            device.rand_buffer_index,
+            device.randn_buffer,
+            device.randn_buffer_index,
+            True,
+            ir_scalar,
+            ir_vector,
+        )
+        return program, [(cond_slot, thr_co._scratches["_cond"])]
+    except Exception:
+        if os.environ.get("BRIAN_RUST_JIT_DEBUG"):
+            import traceback
+
+            traceback.print_exc()
+        return None
+
+
+def _build_span_sessions(network):
+    """Build one span session per maximal contiguous segment of
+    eligible (Rust, main-clock) objects in schedule order. Ineligible
+    objects (custom run, non-Rust code objects, other clocks) are
+    breakpoints: they keep per-op/Python execution, and segment
+    leaders flush monitor buffers around their firing ticks."""
     from brian2.core.base import BrianObject
     from brian2.core.clocks import Clock
     from brian2.devices.device import get_device
 
     active = [obj for obj in network.sorted_objects if obj.active]
     if not active:
-        return None
-    clock = getattr(active[0], "clock", None) or active[0]._clock
-    if not isinstance(clock, Clock):
-        return None
-    specs = []
-    statemonitors = []
-    spikemonitors = []
-    leader = None
+        return []
+    # Main clock: the clock of the first plain-run object with code
+    # objects (custom-run objects such as network_operations carry
+    # their own clocks and must not win this choice).
+    main_clock = None
     for obj in active:
-        if (getattr(obj, "clock", None) or obj._clock) is not clock:
-            return None
-        if type(obj).run is not BrianObject.run:
-            return None
-        codeobjs = obj.code_objects
-        if not codeobjs:
+        if isinstance(obj, Clock):
             continue
-        for codeobj in codeobjs:
+        if type(obj).run is BrianObject.run and obj.code_objects:
+            main_clock = _obj_clock(obj)
+            break
+    if main_clock is None:
+        for obj in active:
+            if not isinstance(obj, Clock):
+                main_clock = _obj_clock(obj)
+                break
+    if main_clock is None or not isinstance(main_clock, Clock):
+        return []
+
+    def eligible(obj):
+        if _obj_clock(obj) is not main_clock:
+            return False
+        if type(obj).run is not BrianObject.run:
+            return False
+        for codeobj in obj.code_objects:
             if not isinstance(codeobj, RustCodeObject):
-                return None
+                return False
             if codeobj.template_name not in SUPPORTED_TEMPLATES:
-                return None
-            spec, varnames = _participant_spec(codeobj)
-            specs.append(spec)
-            if leader is None:
-                leader = codeobj
-            if codeobj.template_name == "statemonitor":
-                statemonitors.append((codeobj, varnames))
-            elif codeobj.template_name == "spikemonitor":
-                spikemonitors.append((codeobj, varnames))
-    if leader is None:
-        return None
+                return False
+        return True
+
+    segments = []
+    current = []
+    periods = []
+    for obj in active:
+        if isinstance(obj, Clock):
+            continue
+        if type(obj).run is BrianObject.run and not obj.code_objects:
+            continue  # inert container: no per-tick effect
+        if eligible(obj):
+            current.append(obj)
+        else:
+            if current:
+                segments.append(current)
+                current = []
+            periods.append(_breakpoint_period(obj, main_clock))
+    if current:
+        segments.append(current)
+    if not segments:
+        return []
+
     ext = _load_extension()
-    rust_session = ext.SpanSession(specs, float(clock.dt_))
-    timestep_arr = np.asarray(get_device().get_value(clock.variables["timestep"]))
-    return _SpanSession(rust_session, leader, timestep_arr, statemonitors, spikemonitors)
+    timestep_arr = np.asarray(get_device().get_value(main_clock.variables["timestep"]))
+    sessions = []
+    for segment in segments:
+        entries = []  # (codeobj, spec, varnames) in schedule order
+        statemonitors = []
+        spikemonitors = []
+        for obj in segment:
+            for codeobj in obj.code_objects:
+                spec, varnames = _participant_spec(codeobj)
+                entries.append((codeobj, spec, varnames))
+                if codeobj.template_name == "statemonitor":
+                    statemonitors.append((codeobj, varnames))
+                elif codeobj.template_name == "spikemonitor":
+                    spikemonitors.append((codeobj, varnames))
+        codeobjs = [co for co, _spec, _vn in entries]
+        leader = codeobjs[0] if codeobjs else None
+        # Fuse adjacent (stateupdate, threshold) pairs where possible.
+        specs = []
+        i = 0
+        while i < len(entries):
+            co, spec, _vn = entries[i]
+            if (
+                co.template_name == "stateupdate"
+                and i + 1 < len(entries)
+                and entries[i + 1][0].template_name == "threshold"
+            ):
+                fused = _try_fuse_su_thr(co, entries[i + 1][0])
+                if fused is not None:
+                    program, materialize = fused
+                    thr_extras = entries[i + 1][1][4]
+                    specs.append(
+                        (program, "fused_su_thr", spec[2], materialize, thr_extras)
+                    )
+                    i += 2
+                    continue
+            specs.append(spec)
+            i += 1
+        if leader is None:
+            continue
+        rust_session = ext.SpanSession(specs, float(main_clock.dt_))
+        session = _SpanSession(
+            rust_session, leader, timestep_arr, statemonitors, spikemonitors
+        )
+        session._codeobjs = codeobjs
+        sessions.append(session)
+    for session in sessions:
+        session.periods = periods
+        session.all_sessions = sessions
+    return sessions
 
 
 def _prepare_span(network):
     from brian2.devices.device import get_device
 
     device = get_device()
-    session = None
+    sessions = []
     if not os.environ.get("BRIAN_RUST_NO_SPAN"):
         try:
-            session = _build_span_session(network)
+            sessions = _build_span_sessions(network)
         except Exception:
-            session = None
-    device._rust_span_session = session
-    if session is not None and os.environ.get("BRIAN_RUST_JIT_DEBUG"):
-        print("brian2-rustrt: span session active", file=__import__("sys").stderr)
+            sessions = []
+    device._rust_span_sessions = (
+        {id(co): s for s in sessions for co in _session_codeobjs(s)} if sessions else None
+    )
+    # Legacy single-session attribute (first segment).
+    device._rust_span_session = sessions[0] if sessions else None
+    device._rust_span_all = sessions
+    if sessions and os.environ.get("BRIAN_RUST_JIT_DEBUG"):
+        print(
+            f"brian2-rustrt: span session active ({len(sessions)} segment(s))",
+            file=__import__("sys").stderr,
+        )
+
+
+def _session_codeobjs(session):
+    # All code objects covered by this session (leader annotation is
+    # via session.leader; the mapping is keyed by every participant).
+    return session._codeobjs
 
 
 def _scalar_record_value(codeobj, varname):
@@ -1620,6 +1842,13 @@ def _flush_span(session):
     # StateMonitor.record_single_timestep) take the per-op path
     # instead of running another span step into a flushed session.
     session.active = False
+    _flush_span_buffers(session)
+
+
+def _flush_span_buffers(session):
+    """Write buffered monitor rows into the device arrays (non-terminal:
+    the session stays active; used before Python breakpoints that may
+    read monitor data mid-run)."""
     for (codeobj, varnames), (t_arr, recs) in zip(
         session.statemonitors, session.rust.take_statemonitors()
     ):
