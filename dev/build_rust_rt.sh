@@ -8,9 +8,12 @@ cd "$(dirname "$0")/.."
 PY=.venv/bin/python
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
-# target-cpu=native enables SIMD autovectorization of the columnar loops;
-# the resulting .so is specific to this machine (by design for a local build).
-RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" \
+# No -C target-cpu=native: release wheels must be portable. The
+# extension detects CPU features at runtime (AVX2/AVX-512 in the
+# emitter) and Cranelift JITs for the host dynamically, so the flag
+# only speeds the Rust columnar glue. For a local-only build where
+# that matters, pass RUSTFLAGS="-C target-cpu=native" explicitly.
+RUSTFLAGS="${RUSTFLAGS:-}" \
     "$PY" -m maturin build --manifest-path rust/Cargo.toml \
     --interpreter "$PY" --release --out "$TMPD/dist"
 "$PY" - "$TMPD" <<'EOF'

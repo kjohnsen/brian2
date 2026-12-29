@@ -659,7 +659,7 @@ def test_partial_span_network_operation(monkeypatch):
 
             net = b2.Network(G, M, SM, probe)
             net.run(20 * ms)
-            engaged = bool(getattr(get_device(), "_rust_span_sessions", None))
+            engaged = bool(getattr(get_device(), "_rust_span_all", None))
             return (
                 np.asarray(M.i).copy(),
                 np.asarray(M.t).copy(),

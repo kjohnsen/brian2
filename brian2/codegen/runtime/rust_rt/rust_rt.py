@@ -1139,7 +1139,16 @@ class RustCodeObject(CodeObject):
             built = _build_program(
                 code, variables, variable_indices, owner, get_device()
             )
-        except _Unsupported:
+        except _Unsupported as exc:
+            # Never fall back silently inside a hot loop: surface it
+            # (once per template) so users can tell why a model is
+            # slow. Brian2's logger dedupes with once=True.
+            logger.warning(
+                f"rust target: falling back to NumPy for template "
+                f"'{template_name}' ({exc}); this operation will run "
+                f"per-op in Python instead of the Rust engine",
+                once=True,
+            )
             return _make_numpy_fallback(
                 code, owner, variables, variable_indices, template_name, name
             )
@@ -1804,9 +1813,9 @@ def _prepare_span(network):
             sessions = _build_span_sessions(network)
         except Exception:
             sessions = []
-    device._rust_span_sessions = (
-        {id(co): s for s in sessions for co in _session_codeobjs(s)} if sessions else None
-    )
+    # No id()-keyed session map: Brian2 code_objects are weakref
+    # proxies while execution uses referents (see _session_for,
+    # which resolves by equality with a generation-stamped cache).
     # Legacy single-session attribute (first segment).
     device._rust_span_session = sessions[0] if sessions else None
     device._rust_span_all = sessions
