@@ -563,6 +563,11 @@ enum IrExpr {
 #[derive(Clone, Debug)]
 enum IrStmt {
     Assign { slot: usize, value: IrExpr },
+    // Conditional assign (refractory guard): stores `value` only where
+    // the cond slot is true, else keeps the current slot value. The
+    // builder only emits this for draw-free value expressions, so the
+    // branchless select preserves RNG draw order. Cond true = store.
+    AssignCond { slot: usize, cond_slot: usize, value: IrExpr },
     StoreOp { slot: usize, op: Arith, value: IrExpr },
 }
 
@@ -677,6 +682,11 @@ fn decode_ir_program(obj: &Bound<'_, PyAny>) -> Option<Vec<IrStmt>> {
             "assign" => out.push(IrStmt::Assign {
                 slot: t.get_item(1).ok()?.extract().ok()?,
                 value: decode_ir_expr(&t.get_item(2).ok()?)?,
+            }),
+            "assigncond" => out.push(IrStmt::AssignCond {
+                slot: t.get_item(1).ok()?.extract().ok()?,
+                cond_slot: t.get_item(2).ok()?.extract().ok()?,
+                value: decode_ir_expr(&t.get_item(3).ok()?)?,
             }),
             "storeop" => out.push(IrStmt::StoreOp {
                 slot: t.get_item(1).ok()?.extract().ok()?,
@@ -837,6 +847,13 @@ fn emit_ir_stmt(tr: &mut Translator, stmt: &IrStmt) -> Result<(), String> {
         IrStmt::Assign { slot, value } => {
             let v = emit_ir_expr(tr, value)?;
             tr.store_slot(*slot, v)
+        }
+        IrStmt::AssignCond { slot, cond_slot, value } => {
+            let c = tr.load_slot(*cond_slot)?;
+            let cur = tr.load_slot(*slot)?;
+            let v = emit_ir_expr(tr, value)?;
+            let r = tr.select_ir(c, v, cur)?;
+            tr.store_slot(*slot, r)
         }
         IrStmt::StoreOp { slot, op, value } => {
             let cur = tr.load_slot(*slot)?;
@@ -4029,12 +4046,19 @@ fn compile_jit_program(
                 }
                 Instr::Store { slot, cond } => {
                     let v = popv!();
-                    if tr.vec2 && cond.is_some() {
-                        return Err("vec2 conditional store".into());
-                    }
                     match cond {
                         Some(cs) => {
                             let c = tr.load_slot(cs)?;
+                            if tr.vec2 {
+                                // Branchless conditional store: select
+                                // the new value where cond holds, else
+                                // keep the current slot value.
+                                let cur_v = tr.load_slot(slot)?;
+                                let r = tr.select_ir(c, v, cur_v)?;
+                                tr.store_slot(slot, r)?;
+                                cur += 1;
+                                continue;
+                            }
                             let c8 = tr.to_bool_i8(c);
                             let z = tr.iconst8(0);
                             let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);
@@ -4052,14 +4076,19 @@ fn compile_jit_program(
                 }
                 Instr::StoreOp { slot, op, cond } => {
                     let rhs = popv!();
-                    if tr.vec2 && cond.is_some() {
-                        return Err("vec2 conditional store_op".into());
-                    }
                     let cur_v = tr.load_slot(slot)?;
                     let res = tr.binop_ir(op, cur_v, rhs)?;
                     match cond {
                         Some(cs) => {
                             let c = tr.load_slot(cs)?;
+                            if tr.vec2 {
+                                // Branchless conditional store-op (see
+                                // the Store arm above).
+                                let r = tr.select_ir(c, res, cur_v)?;
+                                tr.store_slot(slot, r)?;
+                                cur += 1;
+                                continue;
+                            }
                             let c8 = tr.to_bool_i8(c);
                             let z = tr.iconst8(0);
                             let isfalse = tr.bcx.ins().icmp(IntCC::Equal, c8, z);

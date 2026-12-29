@@ -843,8 +843,23 @@ class _Builder:
                 tree = ast.parse(code.strip(), mode="eval")
             except SyntaxError as ex:
                 raise _Unsupported(f"unparseable expression {code!r}") from ex
-            if self.conditional_write.get(stmt.var) is not None:
-                raise _Unsupported("conditional write in IR")
+            cond_name = self.conditional_write.get(stmt.var)
+            if cond_name is not None:
+                # Branchless conditional assign (select) is only sound
+                # when the value expression draws no randomness: a
+                # skipped Cython store also skips its rand() draws.
+                # Refractory-guarded updates are the motivating case.
+                if scalar_mode:
+                    raise _Unsupported("conditional write in scalar IR")
+                if _contains_rand_call(tree.body):
+                    raise _Unsupported("conditional write with rand() in IR")
+                if stmt.op not in (":=", "="):
+                    raise _Unsupported("conditional storeop in IR")
+                cond_slot = self._read_slot(cond_name, scalar_mode=False)
+                slot_id = self._write_slot(stmt.var, scalar_mode)
+                expr = self.compile_expr_ir(tree.body, scalar_mode)
+                out.append(("assigncond", slot_id, cond_slot, expr))
+                continue
             slot_id = self._write_slot(stmt.var, scalar_mode)
             expr = self.compile_expr_ir(tree.body, scalar_mode)
             if stmt.op in (":=", "="):

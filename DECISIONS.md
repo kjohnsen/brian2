@@ -390,6 +390,29 @@ time): neuron steady 0.199s vs 0.200s IR-off (N=10k x 200ms), large-N
 in-process builds (numpy-vs-Cython mismatches identically), so
 parity tests must use explicit edge lists.
 
+Refractory was the dominant remaining bench gap (ablation at
+N=100k x 20ms: stateupdate-only tied with Cython, full model without
+refractory tied, adding refractory cost rust +0.083s vs Cython
++0.005s), because conditional writes made stateupdate IR-ineligible
+and bailed vec2 entirely. Fixed branchlessly on both paths: the
+bytecode vec2 Store/StoreOp cond lowering now selects instead of
+Err-ing, and the IR gained `assigncond` (builder emits it only for
+draw-free value expressions — a skipped Cython store also skips its
+rand() draws, so the select must not change draw order; cond storeops
+stay ineligible). Canonical bench: 0.210s -> 0.197s steady (N=10k),
+0.168s -> 0.155s (N=100k); 26/26 parity in all modes.
+
+FMA/AVX ceiling, probed directly against Cranelift 0.130.2 (host has
+FMA+AVX2+AVX512): mul+add compiles to separate `vmulpd`+`vaddpd`
+(Cranelift neither contracts nor exposes an fma IR op; an imported
+`fma` stays a real `call`), and F64X4 fails compilation outright
+("Unexpected SSA-value type: f64x4"). F64X2 is the FP vector ceiling,
+so the remaining ~1.6x steady-state gap to `-march=native -ffast-math`
+Cython (AVX2 width + FMA contraction) is a backend ceiling under the
+bit-exact-vs-strict-Cython contract, not an engineering miss. Closing
+it would require an LLVM backend — a separate project decision, not
+scheduled.
+
 ## Build and run
 
 ```sh
