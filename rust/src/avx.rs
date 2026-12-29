@@ -1,0 +1,1547 @@
+// Straight-line x86-64 AVX2/AVX-512 emitter for the typed IR
+// (Bet A). Lowers whole vector programs (range domains, no calls
+// beyond sqrt/abs/clip/ceil/floor, no gathers) directly to AVX2
+// (4xf64) or AVX-512 (8xf64) machine code with a tiny register
+// allocator over expression trees. Anything outside that envelope
+// declines (Err) and the caller falls back to the Cranelift vec2
+// kernel. IEEE f64/i64 ops are bit-identical at any width, so the
+// strict-IEEE bar holds; FMA contraction only under
+// BRIAN_RUST_FMA=1, mirroring the Cranelift path.
+
+use iced_x86::code_asm::registers::gpr8::dl;
+use iced_x86::code_asm::registers::k::k1;
+use iced_x86::code_asm::*;
+
+use crate::{Arith, Cmp, DType, IrExpr, IrStmt, Slot, Ty, binop_result_ty, fma_enabled};
+
+pub struct AvxKernel {
+    pub addr: usize,
+    pub lanes: usize,
+}
+
+struct CpuInfo {
+    lanes: usize,
+    avx512: bool,
+    has_dq: bool,
+}
+
+fn detect() -> Option<CpuInfo> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+            return None;
+        }
+        let mut avx512 = std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl");
+        // Debug/tuning override (AVX-512 downclocking can make the
+        // 4-wide path faster on some parts): BRIAN_RUST_AVX_LANES=4.
+        if let Ok(v) = std::env::var("BRIAN_RUST_AVX_LANES") {
+            if v == "4" {
+                avx512 = false;
+            }
+        }
+        let has_dq = avx512 && std::is_x86_feature_detected!("avx512dq");
+        Some(CpuInfo {
+            lanes: if avx512 { 8 } else { 4 },
+            avx512,
+            has_dq,
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+// Executable arena: append-only chunks, never freed (kernels must
+// outlive their Program handles; same lifetime policy as the
+// shared Cranelift JITModule).
+struct Arena {
+    chunks: Vec<(usize, usize)>, // (ptr, cap)
+    cur: usize,
+}
+
+impl Arena {
+    // Returns (kernel_addr, chunk_ptr, chunk_cap).
+    fn alloc(&mut self, size: usize) -> Option<(usize, usize, usize)> {
+        let size = (size + 15) & !15;
+        if self.chunks.is_empty() || self.cur + size > self.chunks.last().unwrap().1 {
+            let cap = 4 * 1024 * 1024;
+            let ptr = os_alloc(cap)?;
+            self.chunks.push((ptr, cap));
+            self.cur = 0;
+        }
+        let (base, cap) = *self.chunks.last().unwrap();
+        let at = self.cur;
+        self.cur += size;
+        Some((base + at, base, cap))
+    }
+}
+
+thread_local! {
+    static ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena {
+        chunks: Vec::new(),
+        cur: 0,
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn os_alloc(cap: usize) -> Option<usize> {
+    extern "C" {
+        fn mmap(
+            addr: *mut u8,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    }
+    let ptr = unsafe { mmap(std::ptr::null_mut(), cap, 0x1 | 0x2, 0x2 | 0x20, -1, 0) };
+    if ptr == usize::MAX as *mut u8 || ptr.is_null() {
+        return None;
+    }
+    Some(ptr as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn os_protect(ptr: usize, cap: usize, exec: bool) {
+    extern "C" {
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    }
+    let prot = if exec { 0x1 | 0x4 } else { 0x1 | 0x2 };
+    unsafe {
+        mprotect(ptr as *mut u8, cap, prot);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn os_alloc(cap: usize) -> Option<usize> {
+    extern "system" {
+        fn VirtualAlloc(
+            addr: *mut u8,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut u8;
+        fn VirtualProtect(
+            addr: *mut u8,
+            size: usize,
+            new_protect: u32,
+            old: *mut u32,
+        ) -> i32;
+    }
+    let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), cap, 0x3000, 0x04) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(ptr as usize)
+}
+
+#[cfg(target_os = "windows")]
+fn os_protect(ptr: usize, cap: usize, exec: bool) {
+    extern "system" {
+        fn VirtualProtect(
+            addr: *mut u8,
+            size: usize,
+            new_protect: u32,
+            old: *mut u32,
+        ) -> i32;
+    }
+    let mut old = 0u32;
+    unsafe {
+        VirtualProtect(ptr as *mut u8, cap, if exec { 0x20 } else { 0x04 }, &mut old);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn os_alloc(_cap: usize) -> Option<usize> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn os_protect(_ptr: usize, _cap: usize, _exec: bool) {}
+
+fn yr(i: usize) -> AsmRegisterYmm {
+    const R: [AsmRegisterYmm; 16] = [
+        ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13,
+        ymm14, ymm15,
+    ];
+    R[i]
+}
+
+fn zr(i: usize) -> AsmRegisterZmm {
+    const R: [AsmRegisterZmm; 32] = [
+        zmm0, zmm1, zmm2, zmm3, zmm4, zmm5, zmm6, zmm7, zmm8, zmm9, zmm10, zmm11, zmm12, zmm13,
+        zmm14, zmm15, zmm16, zmm17, zmm18, zmm19, zmm20, zmm21, zmm22, zmm23, zmm24, zmm25, zmm26,
+        zmm27, zmm28, zmm29, zmm30, zmm31,
+    ];
+    R[i]
+}
+
+fn xr(i: usize) -> AsmRegisterXmm {
+    const R: [AsmRegisterXmm; 16] = [
+        xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+        xmm14, xmm15,
+    ];
+    R[i]
+}
+
+type ER = Result<(), String>;
+
+fn cv(r: Result<(), IcedError>) -> ER {
+    r.map_err(|e| format!("iced: {e:?}"))
+}
+
+// GP register assignment (both ABIs; everything pushed is restored):
+//   rbx = slot_ptrs, r12 = ftemps, r13 = itemps, rsi = idx (pos+offset)
+//   r10 = pos, r11 = len, r9 = pos_offset; scratch: rax, rcx, rdx, r8.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConstKey {
+    F(u64),
+    I(i64),
+    Scalar(usize),
+    Temp(usize),
+    PackMask,
+}
+
+struct Emit<'a> {
+    asm: CodeAssembler,
+    lanes: usize,
+    avx512: bool,
+    has_dq: bool,
+    slots: &'a [Slot],
+    temp_tys: Vec<Option<Ty>>,
+    free: Vec<usize>,
+    // Loop-invariant constants/scalar broadcasts hoisted into
+    // reserved physical registers (materialised in the prologue).
+    const_regs: std::collections::HashMap<ConstKey, usize>,
+    pinned_slot: Option<usize>,
+    // Per-statement load cache (slot -> pristine register). Cleared
+    // at statement boundaries; regs are returned to the free list
+    // on clear. writable() copies before any in-place mutation.
+    cache: std::collections::HashMap<usize, usize>,
+}
+
+impl<'a> Emit<'a> {
+    fn alloc(&mut self) -> Result<usize, String> {
+        self.free.pop().ok_or_else(|| "avx reg pressure".to_string())
+    }
+    fn release(&mut self, r: usize) {
+        // Reserved const registers stay allocated for the whole
+        // kernel; cached loads stay allocated until statement end.
+        if !self.is_reserved(r) && !self.cache.values().any(|&x| x == r) {
+            self.free.push(r);
+        }
+    }
+    fn cache_clear(&mut self) {
+        let regs: Vec<usize> = self.cache.values().copied().collect();
+        self.cache.clear();
+        for r in regs {
+            if !self.is_reserved(r) {
+                self.free.push(r);
+            }
+        }
+    }
+    fn const_reg(&self, k: ConstKey) -> Option<usize> {
+        self.const_regs.get(&k).copied()
+    }
+    fn is_reserved(&self, r: usize) -> bool {
+        self.const_regs.values().any(|&x| x == r)
+    }
+    // Copy a reserved const or cached-load register before an
+    // in-place write would corrupt the pristine value. No-op for
+    // ordinary registers.
+    fn writable(&mut self, r: usize) -> Result<usize, String> {
+        if self.is_reserved(r) || self.cache.values().any(|&x| x == r) {
+            let n = self.alloc()?;
+            if self.avx512 {
+                cv(self.asm.vmovupd(zr(n), zr(r)))?;
+            } else {
+                cv(self.asm.vmovupd(yr(n), yr(r)))?;
+            }
+            Ok(n)
+        } else {
+            Ok(r)
+        }
+    }
+    fn nregs(&self) -> usize {
+        if self.avx512 { 32 } else { 16 }
+    }
+
+    // Materialise a 64-bit immediate into a GP register via two
+    // zero-extending imm32 halves. (An `or rax, imm32` would
+    // sign-extend a negative low half and poison the high half.)
+    fn movabs64(&mut self, dst: AsmRegister64, v: u64) -> ER {
+        cv(self.asm.mov(eax, (v >> 32) as i32))?;
+        cv(self.asm.shl(rax, 32))?;
+        cv(self.asm.mov(ecx, (v & 0xffff_ffff) as i32))?;
+        cv(self.asm.or(rax, rcx))?;
+        if dst != rax {
+            cv(self.asm.mov(dst, rax))?;
+        }
+        Ok(())
+    }
+
+    fn const_i64(&mut self, dst: usize, v: i64) -> ER {
+        self.movabs64(rax, v as u64)?;
+        if self.avx512 {
+            cv(self.asm.vpbroadcastq(zr(dst), rax))
+        } else {
+            cv(self.asm.vpbroadcastq(yr(dst), rax))
+        }
+    }
+
+    fn const_f64(&mut self, dst: usize, x: f64) -> ER {
+        self.movabs64(rax, x.to_bits())?;
+        cv(self.asm.vmovq(xr(dst), rax))?;
+        if self.avx512 {
+            cv(self.asm.vbroadcastsd(zr(dst), xr(dst)))
+        } else {
+            cv(self.asm.vbroadcastsd(yr(dst), xr(dst)))
+        }
+    }
+
+    fn zero_reg(&mut self, dst: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vpxorq(zr(dst), zr(dst), zr(dst)))
+        } else {
+            cv(self.asm.vpxorq(yr(dst), yr(dst), yr(dst)))
+        }
+    }
+
+    fn load_vec(&mut self, dst: usize, mem: AsmMemoryOperand) -> ER {
+        if self.avx512 {
+            cv(self.asm.vmovupd(zr(dst), mem))
+        } else {
+            cv(self.asm.vmovupd(yr(dst), mem))
+        }
+    }
+
+    fn store_vec(&mut self, mem: AsmMemoryOperand, src: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vmovupd(mem, zr(src)))
+        } else {
+            cv(self.asm.vmovupd(mem, yr(src)))
+        }
+    }
+
+    fn add_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vaddpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vaddpd(yr(d), yr(a), yr(b))) }
+    }
+    fn sub_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vsubpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vsubpd(yr(d), yr(a), yr(b))) }
+    }
+    fn mul_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vmulpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vmulpd(yr(d), yr(a), yr(b))) }
+    }
+    fn div_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vdivpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vdivpd(yr(d), yr(a), yr(b))) }
+    }
+    fn max_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vmaxpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vmaxpd(yr(d), yr(a), yr(b))) }
+    }
+    fn min_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vminpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vminpd(yr(d), yr(a), yr(b))) }
+    }
+    fn add_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpaddq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpaddq(yr(d), yr(a), yr(b))) }
+    }
+    fn sub_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpsubq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpsubq(yr(d), yr(a), yr(b))) }
+    }
+    fn mul_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 {
+            cv(self.asm.vpmullq(zr(d), zr(a), zr(b)))
+        } else {
+            Err("avx2 i64 mul".into())
+        }
+    }
+    fn and_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpandq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpandq(yr(d), yr(a), yr(b))) }
+    }
+    fn or_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vporq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vporq(yr(d), yr(a), yr(b))) }
+    }
+    fn xor_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpxorq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpxorq(yr(d), yr(a), yr(b))) }
+    }
+    fn andn_q(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpandnq(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpandnq(yr(d), yr(a), yr(b))) }
+    }
+    fn xor_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vxorpd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vxorpd(yr(d), yr(a), yr(b))) }
+    }
+    fn and_pd(&mut self, d: usize, a: usize, b: usize) -> ER {
+        if self.avx512 { cv(self.asm.vpandd(zr(d), zr(a), zr(b))) } else { cv(self.asm.vpandd(yr(d), yr(a), yr(b))) }
+    }
+    fn cmp_pd(&mut self, d: usize, a: usize, b: usize, imm: u32) -> ER {
+        if self.avx512 {
+            // EVEX compares write a k mask; expand to a vector mask.
+            // imm: 0 eq_oq, 1 lt_oq, 2 le_oq, 4 ne (neq_uq).
+            match imm {
+                0 => cv(self.asm.vcmpeqpd(k1, zr(a), zr(b)))?,
+                1 => cv(self.asm.vcmplt_oqpd(k1, zr(a), zr(b)))?,
+                2 => cv(self.asm.vcmple_oqpd(k1, zr(a), zr(b)))?,
+                4 => {
+                    cv(self.asm.vcmpeqpd(k1, zr(a), zr(b)))?;
+                    cv(self.asm.kxnorq(k1, k1, k1))?;
+                }
+                _ => return Err("avx512 cmp imm".into()),
+            }
+            cv(self.asm.vpmovm2q(zr(d), k1))
+        } else {
+            cv(self.asm.vcmppd(yr(d), yr(a), yr(b), imm))
+        }
+    }
+    fn blend_pd(&mut self, d: usize, f: usize, t: usize, m: usize) -> ER {
+        if self.avx512 {
+            self.blend_bits(d, f, t, m)
+        } else {
+            cv(self.asm.vblendvpd(yr(d), yr(f), yr(t), yr(m)))
+        }
+    }
+    fn blend_q(&mut self, d: usize, f: usize, t: usize, m: usize) -> ER {
+        if self.avx512 {
+            self.blend_bits(d, f, t, m)
+        } else {
+            cv(self.asm.vpblendvb(yr(d), yr(f), yr(t), yr(m)))
+        }
+    }
+    // AVX-512 bitwise blend (no vmovm2q in iced code_asm):
+    // d = (t & m) | (f & ~m). Callers guarantee d == f.
+    fn blend_bits(&mut self, d: usize, f: usize, t: usize, m: usize) -> ER {
+        debug_assert_eq!(d, f);
+        let tmp = self.alloc()?;
+        self.and_q(tmp, t, m)?;
+        self.andn_q(d, m, f)?;
+        self.or_q(d, d, tmp)?;
+        self.release(tmp);
+        Ok(())
+    }
+    fn shl_q(&mut self, d: usize, a: usize, imm: u32) -> ER {
+        if self.avx512 { cv(self.asm.vpsllq(zr(d), zr(a), imm)) } else { cv(self.asm.vpsllq(yr(d), yr(a), imm)) }
+    }
+    fn sra_q(&mut self, d: usize, a: usize, imm: u32) -> ER {
+        if self.avx512 { cv(self.asm.vpsraq(zr(d), zr(a), imm)) } else { cv(self.asm.vpsraq(yr(d), yr(a), imm)) }
+    }
+    fn sqrt_pd(&mut self, d: usize, a: usize) -> ER {
+        if self.avx512 { cv(self.asm.vsqrtpd(zr(d), zr(a))) } else { cv(self.asm.vsqrtpd(yr(d), yr(a))) }
+    }
+    fn round_pd(&mut self, d: usize, a: usize, imm: u32) -> ER {
+        if self.avx512 {
+            // AVX-512F has no vroundpd (vrangepd is a clamp, not a
+            // round); decline so the kernel falls back to Cranelift.
+            let _ = (d, a, imm);
+            Err("avx512 round".into())
+        } else {
+            cv(self.asm.vroundpd(yr(d), yr(a), imm))
+        }
+    }
+    fn cvt_q2pd(&mut self, d: usize, a: usize) -> ER {
+        if self.has_dq {
+            cv(self.asm.vcvtqq2pd(zr(d), zr(a)))
+        } else {
+            Err("avx i64->f64".into())
+        }
+    }
+    fn cmp_q_512(&mut self, d: usize, a: usize, b: usize, pred: u32) -> ER {
+        // AVX-512: vpcmpq k1, a, b, pred; vpmovm2q d, k1.
+        cv(self.asm.vpcmpq(k1, zr(a), zr(b), pred))?;
+        cv(self.asm.vpmovm2q(zr(d), k1))
+    }
+    fn fma231(&mut self, d: usize, a: usize, b: usize, neg: bool) -> ER {
+        if self.avx512 {
+            if neg {
+                cv(self.asm.vfnmadd231pd(zr(d), zr(a), zr(b)))
+            } else {
+                cv(self.asm.vfmadd231pd(zr(d), zr(a), zr(b)))
+            }
+        } else if neg {
+            cv(self.asm.vfnmadd231pd(yr(d), yr(a), yr(b)))
+        } else {
+            cv(self.asm.vfmadd231pd(yr(d), yr(a), yr(b)))
+        }
+    }
+
+    fn to_f64(&mut self, v: (usize, Ty)) -> Result<(usize, Ty), String> {
+        if v.1 == Ty::F {
+            Ok(v)
+        } else {
+            // Copy first if reserved: the convert is in-place and
+            // must not corrupt a hoisted constant.
+            let r = self.writable(v.0)?;
+            self.cvt_q2pd(r, r)?;
+            Ok((r, Ty::F))
+        }
+    }
+
+    // Expand a 0/1 bool vector (Ty::B) into sign mask lanes in place.
+    fn expand_bool_mask(&mut self, r: usize) -> ER {
+        self.shl_q(r, r, 63)?;
+        self.sra_q(r, r, 63)
+    }
+
+    // band with constant 1 (normalise mask lanes to 0/1).
+    fn band_one(&mut self, r: usize) -> ER {
+        let t = self.alloc()?;
+        self.const_i64(t, 1)?;
+        self.and_q(r, r, t)?;
+        self.release(t);
+        Ok(())
+    }
+
+    // All-ones constant into a fresh register (caller frees).
+    fn ones_reg(&mut self) -> Result<usize, String> {
+        let t = self.alloc()?;
+        self.const_i64(t, -1)?;
+        Ok(t)
+    }
+
+    fn zero_f64_reg(&mut self) -> Result<usize, String> {
+        let t = self.alloc()?;
+        self.const_f64(t, 0.0)?;
+        Ok(t)
+    }
+
+    fn slot_ptr(&mut self, slot: usize) -> ER {
+        if self.pinned_slot == Some(slot) {
+            cv(self.asm.mov(rax, r8))
+        } else {
+            cv(self.asm.mov(rax, rbx + (slot * 8) as i64))
+        }
+    }
+
+    // Broadcast a scalar-array slot value (ptr currently in rax)
+    // into register r. Used by load_slot and prologue hoisting.
+    fn broadcast_scalar(&mut self, r: usize, dtype: DType) -> Result<Ty, String> {
+        match dtype {
+            DType::F64 => {
+                if self.avx512 {
+                    cv(self.asm.vbroadcastsd(zr(r), rax + 0))?;
+                } else {
+                    cv(self.asm.vbroadcastsd(yr(r), rax + 0))?;
+                }
+                Ok(Ty::F)
+            }
+            DType::I64 | DType::U64 => {
+                if self.avx512 {
+                    cv(self.asm.vpbroadcastq(zr(r), rax + 0))?;
+                } else {
+                    cv(self.asm.vpbroadcastq(yr(r), rax + 0))?;
+                }
+                Ok(Ty::I)
+            }
+            DType::Bool => {
+                cv(self.asm.movzx(rax, byte_ptr(rax)))?;
+                if self.avx512 {
+                    cv(self.asm.vpbroadcastq(zr(r), rax))?;
+                } else {
+                    cv(self.asm.vpbroadcastq(yr(r), rax))?;
+                }
+                Ok(Ty::B)
+            }
+            _ => Err("avx scalar load dtype".into()),
+        }
+    }
+
+    // Materialise all hoisted constants into their reserved regs.
+    // Runs in the prologue after GP bases are assigned.
+    fn emit_consts(&mut self) -> ER {
+        if let Some(slot) = self.pinned_slot {
+            cv(self.asm.mov(r8, rbx + (slot * 8) as i64))?;
+        }
+        let mut items: Vec<(ConstKey, usize)> =
+            self.const_regs.iter().map(|(k, &r)| (*k, r)).collect();
+        items.sort_by_key(|(_, r)| *r);
+        for (k, r) in items {
+            match k {
+                ConstKey::F(bits) => self.const_f64(r, f64::from_bits(bits))?,
+                ConstKey::I(v) => self.const_i64(r, v)?,
+                ConstKey::Scalar(slot) => {
+                    let dtype = match &self.slots[slot] {
+                        Slot::ScalarArray { dtype, .. } => *dtype,
+                        _ => return Err("avx hoist non-scalar".into()),
+                    };
+                    self.slot_ptr(slot)?;
+                    self.broadcast_scalar(r, dtype)?;
+                }
+                ConstKey::Temp(slot) => {
+                    let ty = self.temp_tys[slot].ok_or("avx hoist temp type")?;
+                    let disp = (slot * self.lanes * 8) as i64;
+                    if ty == Ty::F {
+                        self.load_vec(r, r12 + disp)?;
+                    } else {
+                        self.load_vec(r, r13 + disp)?;
+                    }
+                }
+                ConstKey::PackMask => {
+                    // Byte-shuffle mask gathering lane low bytes to
+                    // positions 0..lanes (upper bytes unused).
+                    self.zero_reg(r)?;
+                    for k in 0..self.lanes {
+                        cv(self.asm.mov(eax, (k * 8) as i32))?;
+                        cv(self.asm.vpinsrb(xr(r), xr(r), rax, k as u32))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_slot(&mut self, slot: usize) -> Result<(usize, Ty), String> {
+        match &self.slots[slot] {
+            Slot::Const(v) => {
+                let (key, ty) = match v {
+                    crate::Value::F(x) => (ConstKey::F(x.to_bits()), Ty::F),
+                    crate::Value::I(x) => (ConstKey::I(*x), Ty::I),
+                    crate::Value::B(b) => (ConstKey::I(if *b { 1 } else { 0 }), Ty::B),
+                };
+                if let Some(r) = self.const_reg(key) {
+                    return Ok((r, ty));
+                }
+                let r = self.alloc()?;
+                match v {
+                    crate::Value::F(x) => self.const_f64(r, *x)?,
+                    crate::Value::I(x) => self.const_i64(r, *x)?,
+                    crate::Value::B(b) => self.const_i64(r, if *b { 1 } else { 0 })?,
+                }
+                Ok((r, ty))
+            }
+            Slot::ScalarArray { dtype, .. } => {
+                if let Some(r) = self.const_reg(ConstKey::Scalar(slot)) {
+                    let ty = match dtype {
+                        DType::F64 => Ty::F,
+                        DType::I64 | DType::U64 => Ty::I,
+                        _ => Ty::B,
+                    };
+                    return Ok((r, ty));
+                }
+                self.slot_ptr(slot)?;
+                let r = self.alloc()?;
+                let ty = self.broadcast_scalar(r, *dtype)?;
+                Ok((r, ty))
+            }
+            Slot::Array { dtype, index_slot, .. } => {
+                if *index_slot >= 0 {
+                    return Err("avx gather".into());
+                }
+                if let Some(&r) = self.cache.get(&slot) {
+                    let ty = match dtype {
+                        DType::F64 => Ty::F,
+                        DType::I64 | DType::U64 => Ty::I,
+                        DType::Bool => Ty::B,
+                        _ => return Err("avx array load dtype".into()),
+                    };
+                    return Ok((r, ty));
+                }
+                self.slot_ptr(slot)?;
+                match dtype {
+                    DType::F64 | DType::I64 | DType::U64 => {
+                        let r = self.alloc()?;
+                        self.load_vec(r, rax + rsi * 8)?;
+                        self.cache.insert(slot, r);
+                        Ok((r, if *dtype == DType::F64 { Ty::F } else { Ty::I }))
+                    }
+                    DType::Bool => {
+                        // Word load of `lanes` bool bytes + sign-extend
+                        // to 64-bit lanes (values are 0/1).
+                        let r = self.alloc()?;
+                        let t = self.alloc()?;
+                        if self.lanes == 4 {
+                            cv(self.asm.vmovd(xr(t), rax + rsi))?;
+                            cv(self.asm.vpmovsxbq(yr(r), xr(t)))?;
+                        } else {
+                            cv(self.asm.vmovq(xr(t), rax + rsi))?;
+                            cv(self.asm.vpmovsxbq(zr(r), xr(t)))?;
+                        }
+                        self.release(t);
+                        self.cache.insert(slot, r);
+                        Ok((r, Ty::B))
+                    }
+                    _ => Err("avx array load dtype".into()),
+                }
+            }
+            Slot::Temp => {
+                if let Some(r) = self.const_reg(ConstKey::Temp(slot)) {
+                    let ty = self.temp_tys[slot].ok_or("avx temp load without type")?;
+                    return Ok((r, ty));
+                }
+                let ty = self.temp_tys[slot].ok_or("avx temp load without type")?;
+                if let Some(&r) = self.cache.get(&slot) {
+                    return Ok((r, ty));
+                }
+                let r = self.alloc()?;
+                let disp = (slot * self.lanes * 8) as i64;
+                if ty == Ty::F {
+                    self.load_vec(r, r12 + disp)?;
+                } else {
+                    self.load_vec(r, r13 + disp)?;
+                }
+                self.cache.insert(slot, r);
+                Ok((r, ty))
+            }
+            Slot::TimedArray { .. } => Err("avx timedarray load".into()),
+        }
+    }
+
+    fn store_slot(&mut self, slot: usize, val: (usize, Ty)) -> ER {
+        self.cache.remove(&slot);
+        match &self.slots[slot] {
+            Slot::Temp => {
+                self.temp_tys[slot] = Some(val.1);
+                let disp = (slot * self.lanes * 8) as i64;
+                if val.1 == Ty::F {
+                    self.store_vec(r12 + disp, val.0)
+                } else {
+                    self.store_vec(r13 + disp, val.0)
+                }
+            }
+            Slot::Array { dtype, index_slot, .. } => {
+                if *index_slot >= 0 {
+                    return Err("avx gather store".into());
+                }
+                match (dtype, val.1) {
+                    (DType::F64, Ty::F) => {
+                        self.slot_ptr(slot)?;
+                        self.store_vec(rax + rsi * 8, val.0)
+                    }
+                    (DType::F64, _) => {
+                        let r = self.writable(val.0)?;
+                        self.cvt_q2pd(r, r)?;
+                        self.slot_ptr(slot)?;
+                        let res = self.store_vec(rax + rsi * 8, r);
+                        if r != val.0 {
+                            self.release(r);
+                        }
+                        res
+                    }
+                    (DType::I64 | DType::U64, Ty::I) | (DType::I64 | DType::U64, Ty::B) => {
+                        self.slot_ptr(slot)?;
+                        self.store_vec(rax + rsi * 8, val.0)
+                    }
+                    (DType::Bool, _) => {
+                        // Vectorised pack: shuffle lane low bytes to
+                        // positions 0..lanes, store one word. Falls
+                        // back to Err (whole kernel declines) if the
+                        // pack mask was not reserved.
+                        let mask = self
+                            .const_reg(ConstKey::PackMask)
+                            .ok_or("avx pack mask not reserved")?;
+                        let t = self.alloc()?;
+                        if self.avx512 {
+                            cv(self.asm.vpshufb(zr(t), zr(val.0), zr(mask)))?;
+                        } else {
+                            cv(self.asm.vpshufb(yr(t), yr(val.0), yr(mask)))?;
+                        }
+                        self.slot_ptr(slot)?;
+                        if self.lanes == 8 {
+                            cv(self.asm.vmovq(rax + rsi, xr(t)))?;
+                        } else {
+                            cv(self.asm.vmovd(rax + rsi, xr(t)))?;
+                        }
+                        self.release(t);
+                        Ok(())
+                    }
+                    _ => Err("avx store dtype".into()),
+                }
+            }
+            _ => Err("avx bad store target".into()),
+        }
+    }
+
+    fn apply_binop(&mut self, op: Arith, a: (usize, Ty), b: (usize, Ty)) -> Result<(usize, Ty), String> {
+        let a = (self.writable(a.0)?, a.1);
+        if binop_result_ty(op, a.1, b.1) == Ty::F {
+            let (ar, _) = self.to_f64(a)?;
+            let (br, _) = self.to_f64(b)?;
+            match op {
+                Arith::Add => self.add_pd(ar, ar, br)?,
+                Arith::Sub => self.sub_pd(ar, ar, br)?,
+                Arith::Mul => self.mul_pd(ar, ar, br)?,
+                Arith::Div => self.div_pd(ar, ar, br)?,
+                _ => return Err("avx float binop".into()),
+            }
+            self.release(br);
+            Ok((ar, Ty::F))
+        } else {
+            match op {
+                Arith::Add => self.add_q(a.0, a.0, b.0)?,
+                Arith::Sub => self.sub_q(a.0, a.0, b.0)?,
+                Arith::Mul => self.mul_q(a.0, a.0, b.0)?,
+                _ => return Err("avx int binop".into()),
+            }
+            self.release(b.0);
+            Ok((a.0, Ty::I))
+        }
+    }
+
+    fn cmp_apply(&mut self, op: Cmp, a: (usize, Ty), b: (usize, Ty)) -> Result<(usize, Ty), String> {
+        let a = (self.writable(a.0)?, a.1);
+        if a.1 == Ty::I && b.1 == Ty::I {
+            if self.avx512 {
+                let pred = match op {
+                    Cmp::Eq => 0,
+                    Cmp::Lt => 1,
+                    Cmp::Le => 2,
+                    Cmp::Ne => 4,
+                    Cmp::Ge => 5,
+                    Cmp::Gt => 6,
+                };
+                self.cmp_q_512(a.0, a.0, b.0, pred)?;
+            } else {
+                match op {
+                    Cmp::Eq => cv(self.asm.vpcmpeqq(yr(a.0), yr(a.0), yr(b.0)))?,
+                    Cmp::Gt => cv(self.asm.vpcmpgtd(yr(a.0), yr(a.0), yr(b.0)))?,
+                    Cmp::Lt => cv(self.asm.vpcmpgtd(yr(a.0), yr(b.0), yr(a.0)))?,
+                    Cmp::Ne => {
+                        let t = self.alloc()?;
+                        cv(self.asm.vpcmpgtd(yr(t), yr(b.0), yr(a.0)))?;
+                        cv(self.asm.vpcmpgtd(yr(a.0), yr(a.0), yr(b.0)))?;
+                        self.or_q(a.0, a.0, t)?;
+                        self.release(t);
+                    }
+                    Cmp::Le => {
+                        let t = self.alloc()?;
+                        cv(self.asm.vpcmpgtd(yr(t), yr(a.0), yr(b.0)))?;
+                        let ones = self.ones_reg()?;
+                        self.andn_q(a.0, t, ones)?;
+                        self.release(t);
+                        self.release(ones);
+                    }
+                    Cmp::Ge => {
+                        let t = self.alloc()?;
+                        cv(self.asm.vpcmpgtd(yr(t), yr(b.0), yr(a.0)))?;
+                        let ones = self.ones_reg()?;
+                        self.andn_q(a.0, t, ones)?;
+                        self.release(t);
+                        self.release(ones);
+                    }
+                }
+            }
+            self.band_one(a.0)?;
+            self.release(b.0);
+            Ok((a.0, Ty::B))
+        } else {
+            let (ar, _) = self.to_f64(a)?;
+            let (br, _) = self.to_f64(b)?;
+            let (x, y, imm) = match op {
+                Cmp::Eq => (ar, br, 0),
+                Cmp::Lt => (ar, br, 1),
+                Cmp::Le => (ar, br, 2),
+                Cmp::Ne => (ar, br, 4),
+                Cmp::Gt => (br, ar, 1),
+                Cmp::Ge => (br, ar, 2),
+            };
+            self.cmp_pd(ar, x, y, imm)?;
+            self.band_one(ar)?;
+            self.release(br);
+            Ok((ar, Ty::B))
+        }
+    }
+
+    // Mask from a condition value (any Ty) into its own register.
+    fn cond_mask(&mut self, c: (usize, Ty)) -> ER {
+        match c.1 {
+            Ty::B => self.expand_bool_mask(c.0),
+            Ty::I => {
+                if self.avx512 {
+                    let z = self.alloc()?;
+                    self.zero_reg(z)?;
+                    self.cmp_q_512(c.0, c.0, z, 4)?;
+                    self.release(z);
+                } else {
+                    let z = self.alloc()?;
+                    self.zero_reg(z)?;
+                    cv(self.asm.vpcmpeqq(yr(c.0), yr(c.0), yr(z)))?;
+                    self.release(z);
+                    let ones = self.ones_reg()?;
+                    self.andn_q(c.0, c.0, ones)?;
+                    self.release(ones);
+                }
+                Ok(())
+            }
+            Ty::F => {
+                let z = self.zero_f64_reg()?;
+                self.cmp_pd(c.0, c.0, z, 4)?;
+                self.release(z);
+                Ok(())
+            }
+        }
+    }
+
+    fn select_apply(&mut self, c: (usize, Ty), a: (usize, Ty), b: (usize, Ty)) -> Result<(usize, Ty), String> {
+        let c = (self.writable(c.0)?, c.1);
+        let a = (self.writable(a.0)?, a.1);
+        let rty = if a.1 == Ty::F || b.1 == Ty::F {
+            Ty::F
+        } else if a.1 == Ty::I || b.1 == Ty::I {
+            Ty::I
+        } else {
+            Ty::B
+        };
+        self.cond_mask(c)?;
+        let (ar, br) = if rty == Ty::F {
+            (self.to_f64(a)?.0, self.to_f64(b)?.0)
+        } else {
+            (a.0, b.0)
+        };
+        if rty == Ty::F {
+            self.blend_pd(ar, ar, br, c.0)?;
+        } else {
+            self.blend_q(ar, ar, br, c.0)?;
+        }
+        self.release(br);
+        self.release(c.0);
+        Ok((ar, rty))
+    }
+
+    fn negate_inplace(&mut self, r: usize) -> ER {
+        let t = self.alloc()?;
+        self.const_f64(t, -0.0)?;
+        self.xor_pd(r, r, t)?;
+        self.release(t);
+        Ok(())
+    }
+
+    fn eval_fma(&mut self, op: Arith, a: &IrExpr, b: &IrExpr) -> Result<Option<(usize, Ty)>, String> {
+        // Mirror emit_ir_fma kinds: 0 mul+other, 1 mul-other,
+        // 2 other+mul, 3 other-mul.
+        let (m1, m2, other, kind) = match (a, b) {
+            (IrExpr::BinOp { op: Arith::Mul, a: m1, b: m2 }, o) => {
+                (m1, m2, o, if matches!(op, Arith::Add) { 0 } else { 1 })
+            }
+            (o, IrExpr::BinOp { op: Arith::Mul, a: m1, b: m2 }) => {
+                (m1, m2, o, if matches!(op, Arith::Add) { 2 } else { 3 })
+            }
+            _ => return Ok(None),
+        };
+        let x = self.eval(m1)?;
+        let y = self.eval(m2)?;
+        let o = self.eval(other)?;
+        if x.1 != Ty::F && y.1 != Ty::F && o.1 != Ty::F {
+            let mul = self.apply_binop(Arith::Mul, x, y)?;
+            let r = match kind {
+                0 | 2 => self.apply_binop(Arith::Add, mul, o)?,
+                1 => self.apply_binop(Arith::Sub, mul, o)?,
+                _ => self.apply_binop(Arith::Sub, o, mul)?,
+            };
+            return Ok(Some(r));
+        }
+        let (xr, _) = self.to_f64(x)?;
+        let (yr2, _) = self.to_f64(y)?;
+        let (or2, _) = self.to_f64(o)?;
+        let or2 = self.writable(or2)?;
+        match kind {
+            0 | 2 => self.fma231(or2, xr, yr2, false)?,
+            1 => {
+                self.negate_inplace(or2)?;
+                self.fma231(or2, xr, yr2, false)?;
+            }
+            _ => {
+                let xr = self.writable(xr)?;
+                self.negate_inplace(xr)?;
+                self.fma231(or2, xr, yr2, false)?;
+                self.release(xr);
+            }
+        }
+        self.release(xr);
+        self.release(yr2);
+        Ok(Some((or2, Ty::F)))
+    }
+
+    fn eval_f64_arg(&mut self, args: &[IrExpr], i: usize) -> Result<(usize, Ty), String> {
+        let e = args.get(i).ok_or("call args")?;
+        let v = self.eval(e)?;
+        self.to_f64(v)
+    }
+
+    fn call_apply(&mut self, func: u8, args: &[IrExpr]) -> Result<(usize, Ty), String> {
+        match func {
+            3 => {
+                let v = self.eval_f64_arg(args, 0)?;
+                let v = (self.writable(v.0)?, v.1);
+                self.sqrt_pd(v.0, v.0)?;
+                Ok((v.0, Ty::F))
+            }
+            13 => {
+                let v = self.eval_f64_arg(args, 0)?;
+                let v = (self.writable(v.0)?, v.1);
+                let t = self.alloc()?;
+                self.const_i64(t, 0x7fff_ffff_ffff_ffff)?;
+                self.and_pd(v.0, v.0, t)?;
+                self.release(t);
+                Ok((v.0, Ty::F))
+            }
+            17 | 18 => {
+                let v = self.eval_f64_arg(args, 0)?;
+                let v = (self.writable(v.0)?, v.1);
+                self.round_pd(v.0, v.0, if func == 17 { 2 } else { 1 })?;
+                Ok((v.0, Ty::F))
+            }
+            19 => {
+                // timestep(t, dt) = int((t + 1e-3*dt) / dt). The
+                // Cranelift path saturates; truncating converts are
+                // identical for the sane time indices produced here.
+                let t = self.eval_f64_arg(args, 0)?;
+                let t = (self.writable(t.0)?, t.1);
+                let dt = self.eval_f64_arg(args, 1)?;
+                let c = self.alloc()?;
+                self.const_f64(c, 1e-3)?;
+                self.mul_pd(c, c, dt.0)?;
+                self.add_pd(t.0, t.0, c)?;
+                self.release(c);
+                self.div_pd(t.0, t.0, dt.0)?;
+                self.release(dt.0);
+                // Saturate like Cranelift's fcvt_to_sint_sat: clamp
+                // to [-2^63, 2^63-1024] (largest double below 2^63)
+                // so inf/huge quotients convert instead of yielding
+                // the indefinite INT64_MIN.
+                let lo = self.alloc()?;
+                self.const_f64(lo, -9223372036854775808.0)?;
+                self.max_pd(t.0, t.0, lo)?;
+                self.release(lo);
+                let hi = self.alloc()?;
+                self.const_f64(hi, 9223372036854774784.0)?;
+                self.min_pd(t.0, t.0, hi)?;
+                self.release(hi);
+                if self.avx512 && self.has_dq {
+                    cv(self.asm.vcvttpd2qq(zr(t.0), zr(t.0)))?;
+                } else if self.avx512 && !self.has_dq {
+                    return Err("avx512dq timestep".into());
+                } else {
+                    let fscr = (self.slots.len() * self.lanes * 8) as i64;
+                    let iscr = ((self.slots.len() + 1) * self.lanes * 8) as i64;
+                    self.store_vec(r12 + fscr, t.0)?;
+                    for k in 0..self.lanes {
+                        cv(self.asm.vcvttsd2si(rax, r12 + fscr + (k * 8) as i64))?;
+                        cv(self.asm.mov(r13 + iscr + (k * 8) as i64, rax))?;
+                    }
+                    self.load_vec(t.0, r13 + iscr)?;
+                }
+                Ok((t.0, Ty::I))
+            }
+            15 => {
+                let a = self.eval_f64_arg(args, 0)?;
+                let a = (self.writable(a.0)?, a.1);
+                let lo = self.eval_f64_arg(args, 1)?;
+                let hi = self.eval_f64_arg(args, 2)?;
+                let t = self.alloc()?;
+                self.cmp_pd(t, a.0, lo.0, 1)?;
+                self.blend_pd(a.0, a.0, lo.0, t)?;
+                self.cmp_pd(t, hi.0, a.0, 1)?;
+                self.blend_pd(a.0, a.0, hi.0, t)?;
+                self.release(t);
+                self.release(lo.0);
+                self.release(hi.0);
+                Ok((a.0, Ty::F))
+            }
+            _ => Err(format!("avx call func={func}")),
+        }
+    }
+
+    fn eval(&mut self, e: &IrExpr) -> Result<(usize, Ty), String> {
+        Ok(match e {
+            IrExpr::ConstF(x) => {
+                if let Some(r) = self.const_reg(ConstKey::F(x.to_bits())) {
+                    (r, Ty::F)
+                } else {
+                    let r = self.alloc()?;
+                    self.const_f64(r, *x)?;
+                    (r, Ty::F)
+                }
+            }
+            IrExpr::ConstI(v) => {
+                if let Some(r) = self.const_reg(ConstKey::I(*v)) {
+                    (r, Ty::I)
+                } else {
+                    let r = self.alloc()?;
+                    self.const_i64(r, *v)?;
+                    (r, Ty::I)
+                }
+            }
+            IrExpr::ConstB(b) => {
+                let v = if *b { 1 } else { 0 };
+                if let Some(r) = self.const_reg(ConstKey::I(v)) {
+                    (r, Ty::B)
+                } else {
+                    let r = self.alloc()?;
+                    self.const_i64(r, v)?;
+                    (r, Ty::B)
+                }
+            }
+            IrExpr::Load(slot) => self.load_slot(*slot)?,
+            IrExpr::LoadIndex => {
+                // Build [idx, idx+1, ...) in the second scratch slot
+                // of itemps, then vector-load it (vpinsrq has no
+                // ymm/zmm form in iced code_asm).
+                let r = self.alloc()?;
+                let scratch = ((self.slots.len() + 1) * self.lanes * 8) as i64;
+                for k in 0..self.lanes {
+                    cv(self.asm.lea(rax, rsi + k as i64))?;
+                    cv(self.asm.mov(r13 + scratch + (k * 8) as i64, rax))?;
+                }
+                self.load_vec(r, r13 + scratch)?;
+                (r, Ty::I)
+            }
+            IrExpr::BinOp { op, a, b } => {
+                if fma_enabled() && matches!(*op, Arith::Add | Arith::Sub) {
+                    if let Some(r) = self.eval_fma(*op, a, b)? {
+                        r
+                    } else {
+                        let av = self.eval(a)?;
+                        let bv = self.eval(b)?;
+                        self.apply_binop(*op, av, bv)?
+                    }
+                } else {
+                    let av = self.eval(a)?;
+                    let bv = self.eval(b)?;
+                    self.apply_binop(*op, av, bv)?
+                }
+            }
+            IrExpr::Cmp { op, a, b } => {
+                let av = self.eval(a)?;
+                let bv = self.eval(b)?;
+                self.cmp_apply(*op, av, bv)?
+            }
+            IrExpr::Band(vals) => {
+                let mut acc: Option<(usize, Ty)> = None;
+                for v in vals {
+                    let ev = self.eval(v)?;
+                    if ev.1 == Ty::F {
+                        return Err("avx band float".into());
+                    }
+                    acc = Some(match acc {
+                        None => ev,
+                        Some((ar, _)) => {
+                            let ar = self.writable(ar)?;
+                            self.and_q(ar, ar, ev.0)?;
+                            self.release(ev.0);
+                            (ar, Ty::B)
+                        }
+                    });
+                }
+                acc.ok_or("avx empty band")?
+            }
+            IrExpr::Bor(vals) => {
+                let mut acc: Option<(usize, Ty)> = None;
+                for v in vals {
+                    let ev = self.eval(v)?;
+                    if ev.1 == Ty::F {
+                        return Err("avx bor float".into());
+                    }
+                    acc = Some(match acc {
+                        None => ev,
+                        Some((ar, _)) => {
+                            let ar = self.writable(ar)?;
+                            self.or_q(ar, ar, ev.0)?;
+                            self.release(ev.0);
+                            (ar, Ty::B)
+                        }
+                    });
+                }
+                acc.ok_or("avx empty bor")?
+            }
+            IrExpr::Select { c, a, b } => {
+                let cvv = self.eval(c)?;
+                let av = self.eval(a)?;
+                let bv = self.eval(b)?;
+                self.select_apply(cvv, av, bv)?
+            }
+            IrExpr::Neg(x) => {
+                let v = self.eval(x)?;
+                let v = (self.writable(v.0)?, v.1);
+                if v.1 == Ty::F {
+                    self.negate_inplace(v.0)?;
+                    (v.0, Ty::F)
+                } else {
+                    let t = self.alloc()?;
+                    self.zero_reg(t)?;
+                    self.sub_q(v.0, t, v.0)?;
+                    self.release(t);
+                    (v.0, Ty::I)
+                }
+            }
+            IrExpr::Not(x) => {
+                let v = self.eval(x)?;
+                let v = (self.writable(v.0)?, v.1);
+                match v.1 {
+                    Ty::B => {
+                        let t = self.ones_reg()?;
+                        self.xor_q(v.0, v.0, t)?;
+                        self.release(t);
+                        self.band_one(v.0)?;
+                        (v.0, Ty::B)
+                    }
+                    Ty::I => {
+                        if self.avx512 {
+                            let z = self.alloc()?;
+                            self.zero_reg(z)?;
+                            self.cmp_q_512(v.0, v.0, z, 0)?;
+                            self.release(z);
+                        } else {
+                            let z = self.alloc()?;
+                            self.zero_reg(z)?;
+                            cv(self.asm.vpcmpeqq(yr(v.0), yr(v.0), yr(z)))?;
+                            self.release(z);
+                        }
+                        self.band_one(v.0)?;
+                        (v.0, Ty::B)
+                    }
+                    Ty::F => return Err("avx not float".into()),
+                }
+            }
+            IrExpr::Call { func, args } => self.call_apply(*func, args)?,
+            IrExpr::CallTa { .. } => return Err("avx call_ta".into()),
+        })
+    }
+
+    fn emit_stmt(&mut self, stmt: &IrStmt) -> ER {
+        self.cache_clear();
+        match stmt {
+            IrStmt::Assign { slot, value } => {
+                let v = self.eval(value)?;
+                self.store_slot(*slot, v)?;
+                self.release(v.0);
+                Ok(())
+            }
+            IrStmt::AssignCond { slot, cond_slot, value } => {
+                let c = self.load_slot(*cond_slot)?;
+                if c.1 != Ty::B {
+                    return Err("avx cond not bool".into());
+                }
+                let cur = self.load_slot(*slot)?;
+                let v = self.eval(value)?;
+                let r = self.select_apply(c, v, cur)?;
+                self.store_slot(*slot, r)?;
+                self.release(r.0);
+                Ok(())
+            }
+            IrStmt::StoreOp { slot, op, value } => {
+                let cur = self.load_slot(*slot)?;
+                let v = self.eval(value)?;
+                let r = self.apply_binop(*op, cur, v)?;
+                self.store_slot(*slot, r)?;
+                self.release(r.0);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn collect_consts(
+    e: &IrExpr,
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    stored_temps: &std::collections::HashSet<usize>,
+    out: &mut Vec<ConstKey>,
+) {
+    fn push(out: &mut Vec<ConstKey>, k: ConstKey) {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    match e {
+        IrExpr::ConstF(x) => push(out, ConstKey::F(x.to_bits())),
+        IrExpr::ConstI(v) => push(out, ConstKey::I(*v)),
+        IrExpr::ConstB(b) => push(out, ConstKey::I(if *b { 1 } else { 0 })),
+        IrExpr::Load(slot) => match &slots[*slot] {
+            Slot::Const(crate::Value::F(x)) => push(out, ConstKey::F(x.to_bits())),
+            Slot::Const(crate::Value::I(v)) => push(out, ConstKey::I(*v)),
+            Slot::Const(crate::Value::B(b)) => push(out, ConstKey::I(if *b { 1 } else { 0 })),
+            Slot::ScalarArray { dtype, .. } => {
+                if matches!(dtype, DType::F64 | DType::I64 | DType::U64 | DType::Bool) {
+                    push(out, ConstKey::Scalar(*slot));
+                }
+            }
+            Slot::Temp => {
+                // Invariant temp (never stored by the vector
+                // program): hoist its broadcast-loaded value.
+                if !stored_temps.contains(slot) && temp_types[*slot].is_some() {
+                    push(out, ConstKey::Temp(*slot));
+                }
+            }
+            _ => {}
+        },
+        IrExpr::BinOp { a, b, .. } | IrExpr::Cmp { a, b, .. } => {
+            collect_consts(a, slots, temp_types, stored_temps, out);
+            collect_consts(b, slots, temp_types, stored_temps, out);
+        }
+        IrExpr::Band(vs) | IrExpr::Bor(vs) => {
+            for v in vs {
+                collect_consts(v, slots, temp_types, stored_temps, out);
+            }
+        }
+        IrExpr::Select { c, a, b } => {
+            collect_consts(c, slots, temp_types, stored_temps, out);
+            collect_consts(a, slots, temp_types, stored_temps, out);
+            collect_consts(b, slots, temp_types, stored_temps, out);
+        }
+        IrExpr::Neg(x) | IrExpr::Not(x) => collect_consts(x, slots, temp_types, stored_temps, out),
+        IrExpr::Call { args, .. } => {
+            for a in args {
+                collect_consts(a, slots, temp_types, stored_temps, out);
+            }
+        }
+        IrExpr::LoadIndex | IrExpr::CallTa { .. } => {}
+    }
+}
+
+fn collect_stmt_consts(
+    s: &IrStmt,
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    stored_temps: &std::collections::HashSet<usize>,
+    out: &mut Vec<ConstKey>,
+) {
+    match s {
+        IrStmt::Assign { value, .. } => collect_consts(value, slots, temp_types, stored_temps, out),
+        IrStmt::AssignCond { value, .. } => {
+            collect_consts(value, slots, temp_types, stored_temps, out)
+        }
+        IrStmt::StoreOp { value, .. } => collect_consts(value, slots, temp_types, stored_temps, out),
+    }
+}
+
+fn stmt_target(s: &IrStmt) -> usize {
+    match s {
+        IrStmt::Assign { slot, .. } => *slot,
+        IrStmt::AssignCond { slot, .. } => *slot,
+        IrStmt::StoreOp { slot, .. } => *slot,
+    }
+}
+
+fn count_array_accesses(e: &IrExpr, slots: &[Slot], counts: &mut std::collections::HashMap<usize, usize>) {
+    match e {
+        IrExpr::Load(slot) => {
+            if matches!(slots[*slot], Slot::Array { .. }) {
+                *counts.entry(*slot).or_insert(0) += 1;
+            }
+        }
+        IrExpr::BinOp { a, b, .. } | IrExpr::Cmp { a, b, .. } => {
+            count_array_accesses(a, slots, counts);
+            count_array_accesses(b, slots, counts);
+        }
+        IrExpr::Band(vs) | IrExpr::Bor(vs) => {
+            for v in vs {
+                count_array_accesses(v, slots, counts);
+            }
+        }
+        IrExpr::Select { c, a, b } => {
+            count_array_accesses(c, slots, counts);
+            count_array_accesses(a, slots, counts);
+            count_array_accesses(b, slots, counts);
+        }
+        IrExpr::Neg(x) | IrExpr::Not(x) => count_array_accesses(x, slots, counts),
+        IrExpr::Call { args, .. } => {
+            for a in args {
+                count_array_accesses(a, slots, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
+    let win = cfg!(target_os = "windows");
+    // Parameter moves first (stack args are relative to entry rsp).
+    // Kernel ABI order: len, slot_ptrs, ftemps, itemps, domain,
+    // rand, mat_ptrs, pos_offset. Domain/rand/mat_ptrs unused here.
+    if win {
+        // At entry rsp points at the return address; shadow space
+        // (32B) follows, then stack params 5..8 at +40/+48/+56/+64.
+        // Stage stack params in caller-saved regs first: the pushes
+        // below must save the CALLER's rbx/r12/r13/rsi, so no
+        // callee-saved register may be assigned before them.
+        cv(e.asm.mov(r11, rcx))?; // len
+        cv(e.asm.mov(rax, rsp + 40))?; // ftemps -> rax (staged)
+        cv(e.asm.mov(rcx, rsp + 48))?; // itemps -> rcx (staged)
+        cv(e.asm.mov(r9, rsp + 64))?; // pos_offset
+        // Frame + save callee-saved vector regs xmm6..xmm15.
+        cv(e.asm.sub(rsp, 672))?;
+        for k in 0..10usize {
+            let off = (k * 64) as i64;
+            if e.avx512 {
+                cv(e.asm.vmovups(rsp + off, zr(6 + k)))?;
+            } else {
+                cv(e.asm.vmovups(rsp + off, yr(6 + k)))?;
+            }
+        }
+        cv(e.asm.push(rbx))?;
+        cv(e.asm.push(r12))?;
+        cv(e.asm.push(r13))?;
+        cv(e.asm.push(rsi))?;
+        cv(e.asm.mov(r12, rax))?; // ftemps
+        cv(e.asm.mov(r13, rcx))?; // itemps
+        cv(e.asm.mov(rbx, rdx))?; // slot_ptrs
+    } else {
+        // Stack params sit above the return address: mat_ptrs at
+        // [rsp+8], pos_offset at [rsp+16]. Read offset before the
+        // pushes move rsp; assign callee-saved regs only after.
+        cv(e.asm.mov(r9, rsp + 16))?; // pos_offset
+        cv(e.asm.push(rbx))?;
+        cv(e.asm.push(r12))?;
+        cv(e.asm.push(r13))?;
+        cv(e.asm.push(rsi))?;
+        cv(e.asm.mov(r13, rcx))?; // itemps
+        cv(e.asm.mov(r12, rdx))?; // ftemps
+        cv(e.asm.mov(rbx, rsi))?; // slot_ptrs
+        cv(e.asm.mov(r11, rdi))?; // len
+    }
+    let mut top = e.asm.create_label();
+    let mut exit = e.asm.create_label();
+    e.emit_consts()?;
+    cv(e.asm.xor(r10, r10))?;
+    cv(e.asm.cmp(r11, 0))?;
+    cv(e.asm.jle(exit))?;
+    cv(e.asm.set_label(&mut top))?;
+    cv(e.asm.lea(rsi, r10 + r9))?;
+    for stmt in stmts {
+        e.emit_stmt(stmt)?;
+    }
+    cv(e.asm.add(r10, e.lanes as i32))?;
+    cv(e.asm.cmp(r10, r11))?;
+    cv(e.asm.jl(top))?;
+    cv(e.asm.set_label(&mut exit))?;
+    cv(e.asm.vzeroupper())?;
+    cv(e.asm.pop(rsi))?;
+    cv(e.asm.pop(r13))?;
+    cv(e.asm.pop(r12))?;
+    cv(e.asm.pop(rbx))?;
+    if win {
+        for k in 0..10usize {
+            let off = (k * 64) as i64;
+            if e.avx512 {
+                cv(e.asm.vmovups(zr(6 + k), rsp + off))?;
+            } else {
+                cv(e.asm.vmovups(yr(6 + k), rsp + off))?;
+            }
+        }
+        cv(e.asm.add(rsp, 672))?;
+    }
+    cv(e.asm.ret())
+}
+
+pub fn compile_avx(
+    stmts: &[IrStmt],
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    mat_dtypes: &[Option<crate::DType>],
+) -> Option<AvxKernel> {
+    if mat_dtypes.iter().any(|m| m.is_some()) {
+        if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+            eprintln!("brian2-rustrt: AVX declined: materialized temps");
+        }
+        return None;
+    }
+    let cpu = match detect() {
+        Some(c) => c,
+        None => {
+            if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+                eprintln!("brian2-rustrt: AVX declined: cpu detect");
+            }
+            return None;
+        }
+    };
+    let nregs = if cpu.avx512 { 32 } else { 16 };
+    // Hoist loop-invariant constants/scalars/temps into reserved
+    // regs (highest indices; allocator keeps the low ones).
+    let mut stored_temps: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut has_bool_store = false;
+    let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for s in stmts {
+        let t = stmt_target(s);
+        match &slots[t] {
+            Slot::Temp => {
+                stored_temps.insert(t);
+            }
+            Slot::Array { dtype, .. } => {
+                if *dtype == DType::Bool {
+                    has_bool_store = true;
+                }
+                *counts.entry(t).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+        match s {
+            IrStmt::Assign { value, .. } => count_array_accesses(value, slots, &mut counts),
+            IrStmt::AssignCond { slot, cond_slot, value } => {
+                if matches!(slots[*cond_slot], Slot::Array { .. }) {
+                    *counts.entry(*cond_slot).or_insert(0) += 1;
+                }
+                let _ = slot;
+                count_array_accesses(value, slots, &mut counts);
+            }
+            IrStmt::StoreOp { value, .. } => count_array_accesses(value, slots, &mut counts),
+        }
+    }
+    let mut keys: Vec<ConstKey> = Vec::new();
+    for s in stmts {
+        collect_stmt_consts(s, slots, temp_types, &stored_temps, &mut keys);
+    }
+    if has_bool_store {
+        // Reserve the pack mask first so the cap cannot squeeze it out.
+        keys.retain(|k| *k != ConstKey::PackMask);
+        keys.insert(0, ConstKey::PackMask);
+    }
+    // Pin the most-accessed array slot pointer in r8 (>=2 accesses).
+    let pinned_slot = counts
+        .iter()
+        .filter(|(_, &c)| c >= 2)
+        .max_by_key(|(&slot, &c)| (c, std::cmp::Reverse(slot)))
+        .map(|(&slot, _)| slot);
+    let cap = if cpu.avx512 { 12 } else { 6 };
+    let mut const_regs: std::collections::HashMap<ConstKey, usize> =
+        std::collections::HashMap::new();
+    let mut reserved: Vec<usize> = Vec::new();
+    for (i, k) in keys.iter().take(cap).enumerate() {
+        let reg = nregs - 1 - i;
+        const_regs.insert(*k, reg);
+        reserved.push(reg);
+    }
+    let mut e = Emit {
+        asm: CodeAssembler::new(64).ok()?,
+        lanes: cpu.lanes,
+        avx512: cpu.avx512,
+        has_dq: cpu.has_dq,
+        slots,
+        temp_tys: temp_types.to_vec(),
+        free: (0..nregs).rev().filter(|r| !reserved.contains(r)).collect(),
+        const_regs,
+        pinned_slot,
+        cache: std::collections::HashMap::new(),
+    };
+    if let Err(err) = compile_inner(&mut e, stmts) {
+        if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+            eprintln!("brian2-rustrt: AVX declined: {err}");
+        }
+        return None;
+    }
+    let bytes = match e.asm.assemble(0) {
+        Ok(b) => b,
+        Err(err) => {
+            if std::env::var_os("BRIAN_RUST_JIT_DEBUG").is_some() {
+                eprintln!("brian2-rustrt: AVX declined: assemble {err:?}");
+            }
+            return None;
+        }
+    };
+    let mut addr = None;
+    ARENA.with(|a| {
+        let mut a = a.borrow_mut();
+        if let Some((at, chunk, cap)) = a.alloc(bytes.len()) {
+            os_protect(chunk, cap, false);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+            }
+            os_protect(chunk, cap, true);
+            addr = Some(at);
+        }
+    });
+    addr.map(|addr| AvxKernel {
+        addr,
+        lanes: cpu.lanes,
+    })
+}

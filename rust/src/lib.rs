@@ -24,6 +24,8 @@ use numpy::{PyArray, PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+mod avx;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DType {
     F64,
@@ -313,6 +315,12 @@ struct Program {
     ir_vector: Option<usize>,
     // F64X2 version of the IR vector program (range domains only).
     ir_vector2: Option<usize>,
+    // AVX2/AVX-512 version of the IR vector program (range domains,
+    // call-free straight-line subset); preferred over ir_vector2 for
+    // the bulk of the domain when present. Temp buffers for it use a
+    // lanes*8-byte stride and one extra scratch slot.
+    avx_addr: Option<usize>,
+    avx_lanes: usize,
     // True when the vector program may run on disjoint domain chunks in
     // parallel (see prog_parallel_ok and the Range-spec/domain checks).
     vector_parallel_ok: bool,
@@ -1121,6 +1129,32 @@ fn compile_ir_maybe(
     }
 }
 
+fn compile_avx_maybe(
+    obj: Option<&Bound<'_, PyAny>>,
+    slots: &[Slot],
+    temp_types: &[Option<Ty>],
+    mat_dtypes: &[Option<DType>],
+    enabled: bool,
+    debug: bool,
+) -> Option<(usize, usize)> {
+    if !enabled {
+        return None;
+    }
+    let obj = obj?;
+    let stmts = decode_ir_program(obj)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        avx::compile_avx(&stmts, slots, temp_types, mat_dtypes)
+    })) {
+        Ok(Some(k)) => {
+            if debug {
+                eprintln!("brian2-rustrt: AVX JIT compiled (lanes={})", k.lanes);
+            }
+            Some((k.addr, k.lanes))
+        }
+        _ => None,
+    }
+}
+
 #[pyfunction]
 fn compile_program(
     scalar_prog: &Bound<'_, PyAny>,
@@ -1241,6 +1275,21 @@ fn compile_program(
         jit_debug,
         "vector2",
     );
+    // AVX2/AVX-512 version of the IR vector program (Bet A):
+    // straight-line, call-free subset only; declines to None for
+    // anything else (materialized temps, gathers, libm calls...).
+    let avx_kernel = compile_avx_maybe(
+        ir_vector_prog,
+        &slots_v,
+        &temp_types_v,
+        &mat_dtypes_v,
+        ir_enabled_now && vec2_ok && spec_v == DomainSpec::Range && avx_enabled(),
+        jit_debug,
+    );
+    let (avx_addr, avx_lanes) = match avx_kernel {
+        Some((a, l)) => (Some(a), l),
+        None => (None, 0),
+    };
     // Parallel execution runs the IR vector kernel over disjoint
     // chunks; the bytecode-program check (prog_parallel_ok) still
     // guards rand-bearing programs.
@@ -1270,6 +1319,8 @@ fn compile_program(
         ir_scalar,
         ir_vector,
         ir_vector2,
+        avx_addr,
+        avx_lanes,
         vector_parallel_ok,
     })
 }
@@ -2033,7 +2084,7 @@ impl Program {
         let use_vec2 = !parallel_will_run
             && mat_ok
             && vec2_enabled()
-            && vec2_addr.is_some()
+            && (vec2_addr.is_some() || self.avx_addr.is_some())
             && state.domain_is_range
             && n_dom >= 2;
         // Typed-IR path sits below parallel/vec2: same scalar/vector
@@ -2053,18 +2104,66 @@ impl Program {
             let mut itemps2 = vec![0i64; 2 * nslots];
             self.sync_state_to_buffers_vec2(&state, &mut ftemps2, &mut itemps2);
             self.sync_state_to_buffers(&state, &mut ftemps, &mut itemps);
-            call_jit_addr(
-                vec2_addr.unwrap(),
-                rand_state,
-                (n_dom & !1) as i64,
-                0,
-                &slot_ptrs,
-                &mut ftemps2,
-                &mut itemps2,
-                domain_ptr,
-                &mat_ptrs,
-            );
-            draw_error_check()?;
+            // AVX bulk first (multiples of `lanes`, own temp layout
+            // with one scratch slot for bool packing), remainder
+            // pairs via the vec2 kernel (or scalar IR/VM).
+            let mut covered = 0usize;
+            if let Some(addr) = self.avx_addr {
+                let lanes = self.avx_lanes;
+                if n_dom >= lanes {
+                    let main = n_dom & !(lanes - 1);
+                    let mut favx = vec![0.0f64; (nslots + 2) * lanes];
+                    let mut iax = vec![0i64; (nslots + 2) * lanes];
+                    self.sync_state_to_buffers_lanes(&state, &mut favx, &mut iax, lanes);
+                    call_jit_addr(
+                        addr,
+                        rand_state,
+                        main as i64,
+                        0,
+                        &slot_ptrs,
+                        &mut favx,
+                        &mut iax,
+                        domain_ptr,
+                        &mat_ptrs,
+                    );
+                    draw_error_check()?;
+                    covered = main;
+                }
+            }
+            if covered < (n_dom & !1) {
+                if let Some(va) = vec2_addr {
+                    call_jit_addr(
+                        va,
+                        rand_state,
+                        ((n_dom & !1) - covered) as i64,
+                        covered as i64,
+                        &slot_ptrs,
+                        &mut ftemps2,
+                        &mut itemps2,
+                        domain_ptr,
+                        &mat_ptrs,
+                    );
+                    draw_error_check()?;
+                } else if let Some(sa) = self.ir_vector {
+                    call_jit_addr(
+                        sa,
+                        rand_state,
+                        ((n_dom & !1) - covered) as i64,
+                        covered as i64,
+                        &slot_ptrs,
+                        &mut ftemps,
+                        &mut itemps,
+                        domain_ptr,
+                        &mat_ptrs,
+                    );
+                    draw_error_check()?;
+                } else {
+                    for pos in covered..(n_dom & !1) {
+                        state.pos = pos;
+                        self.run_prog(&self.vector_prog, &mut state, py, false)?;
+                    }
+                }
+            }
             if n_dom % 2 == 1 {
                 if let Some(addr) = self.ir_vector {
                     call_jit_addr(
@@ -2997,6 +3096,27 @@ impl<'a, 'b> Translator<'a, 'b> {
                                 self.bcx.ins().load(ctypes::I64X2, MemFlags::new(), addr, 0);
                             return Ok((v, Ty::I));
                         }
+                        DType::Bool => {
+                            // One 2-byte load for both lanes instead
+                            // of two per-lane byte loads + inserts.
+                            // Byte unpacking assumes a little-endian
+                            // target (x86-64, AArch64, Wasm all are).
+                            let addr = self.bcx.ins().iadd(base, eff);
+                            let w = self
+                                .bcx
+                                .ins()
+                                .load(ctypes::I16, MemFlags::new(), addr, 0);
+                            let w = self.bcx.ins().uextend(ctypes::I64, w);
+                            let ff = self.iconst(0xff);
+                            let b0 = self.bcx.ins().band(w, ff);
+                            let eight = self.iconst(8);
+                            let sh = self.bcx.ins().ushr(w, eight);
+                            let b1 = self.bcx.ins().band(sh, ff);
+                            let z = self.zero_i();
+                            let v = self.bcx.ins().insertlane(z, b0, 0);
+                            let v = self.bcx.ins().insertlane(v, b1, 1);
+                            return Ok((v, Ty::B));
+                        }
                         _ => {
                             let sz = self.iconst(dtype_elem_size(dt));
                             let mut acc: Option<(IrValue, Ty)> = None;
@@ -3645,6 +3765,11 @@ fn vec2_enabled() -> bool {
     std::env::var_os("BRIAN_RUST_NO_VEC2").is_none()
 }
 
+/// AVX2/AVX-512 IR emitter (Bet A). Kill switch: BRIAN_RUST_NO_AVX=1.
+fn avx_enabled() -> bool {
+    std::env::var_os("BRIAN_RUST_NO_AVX").is_none()
+}
+
 /// Opt-in FMA contraction for the IR path (BRIAN_RUST_FMA=1). Fusing
 /// mul+add changes rounding vs strict-IEEE Cython (-ffp-contract=off),
 /// so it is off by default; results stay deterministic and match
@@ -3909,21 +4034,34 @@ impl Program {
         ftemps: &mut [f64],
         itemps: &mut [i64],
     ) {
+        self.sync_state_to_buffers_lanes(state, ftemps, itemps, 2);
+    }
+
+    fn sync_state_to_buffers_lanes(
+        &self,
+        state: &ExecState,
+        ftemps: &mut [f64],
+        itemps: &mut [i64],
+        lanes: usize,
+    ) {
         for slot in 0..self.slots.len() {
             if state.cur_kind[slot] == 3 {
                 match state.temps[slot] {
                     Value::F(x) => {
-                        ftemps[2 * slot] = x;
-                        ftemps[2 * slot + 1] = x;
+                        for l in 0..lanes {
+                            ftemps[slot * lanes + l] = x;
+                        }
                     }
                     Value::I(x) => {
-                        itemps[2 * slot] = x;
-                        itemps[2 * slot + 1] = x;
+                        for l in 0..lanes {
+                            itemps[slot * lanes + l] = x;
+                        }
                     }
                     Value::B(b) => {
                         let v = if b { 1 } else { 0 };
-                        itemps[2 * slot] = v;
-                        itemps[2 * slot + 1] = v;
+                        for l in 0..lanes {
+                            itemps[slot * lanes + l] = v;
+                        }
                     }
                 }
             }

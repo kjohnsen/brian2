@@ -17,6 +17,7 @@ cranelift-frontend = "=0.130.2"
 cranelift-jit = "=0.130.2"
 cranelift-module = "=0.130.2"
 cranelift-native = "=0.130.2"
+iced-x86 = { version = "1.22.0", features = ["code_asm"] }
 
 [profile.release]
 opt-level = 3

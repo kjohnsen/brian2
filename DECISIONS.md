@@ -497,6 +497,51 @@ result (all pass except expected test_GSL x18 and pre-existing
 bytecode because the VM consumes it; if a future cleanup drops
 the VM too, the builder collapses to IR-only emission.
 
+## Bet A: hand-emitted AVX2/AVX-512 IR backend
+
+`rust/src/avx.rs` emits straight-line x86-64 machine code for the
+typed IR directly (iced-x86 `code_asm`), bypassing Cranelift for
+range-domain vector programs in the call-free subset (calls other
+than sqrt/abs/clip/ceil/floor/timestep, gathers, TimedArray,
+materialized temps, F32/I32 element loads/stores, int div/mod and
+float mod decline to the Cranelift vec2 kernel). Runtime cpuid
+gates AVX2+FMA (4 lanes) and AVX512F+BW+VL (8 lanes, DQ for
+i64 mul/convert); `BRIAN_RUST_NO_AVX=1` disables it and
+`BRIAN_RUST_AVX_LANES=4` forces AVX2. Kernels live in a
+never-freed executable arena (Linux/Windows; macOS declines for
+now) and share the Cranelift kernel ABI and temp-buffer layout
+(stride lanes*8, plus scratch slots for bool packing and
+LoadIndex). Features: hoisted invariants (constants, scalar
+arrays, never-stored temps) in reserved registers with
+copy-on-write guards, per-statement load cache, pinned hottest
+slot pointer, word-load bool arrays with vpshufb packing, masked
+blends (bitwise on AVX-512), saturating timestep convert.
+Dispatch prefers AVX for the bulk of a domain, remainder via
+vec2/scalar/VM as before; parallel still uses the Cranelift
+scalar kernel chunked.
+
+Correctness was the hard part; three bugs found by parity/boundary
+probes and fixed: callee-saved registers assigned before being
+pushed (corrupted caller state), bool-pack byte stores using
+element scale 8 instead of 1 (heap corruption), and imm32
+sign-extension in movabs64 poisoning constants whose low half has
+the top bit set (0.001 became NaN). Verified: parity 26/26 in
+normal/NO_AVX/NO_VEC2/VM-only/parallel modes, bit-identical
+values vs the Cranelift path for N=1..9999, soak spot-check clean.
+(`BRIAN_RUST_FMA=1` parity failures are pre-existing: FMA changes
+rounding by design and the suite asserts bit-exactness vs strict
+Cython.)
+
+Performance verdict (100k LIF+refractory, this host): AVX ~= the
+Cranelift F64X2 kernel (full ~0.15s both; Cython 0.10s). The loop
+is not instruction-width bound at this size, and per-iteration
+constant hoisting / load caching / vectorised bool packing moved
+it by less than run-to-run noise. So on this host Bet A is
+neutral for canonical models, with the expected upside on
+AVX2-only machines (256-bit vs Cranelift's 128-bit) and for
+refractory-heavy shapes at other sizes. HH is unchanged (exp
+declines to scalar libm); see the fast-math exp work below.
+
 ## Build and run
 
 ```sh
