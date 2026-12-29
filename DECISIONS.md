@@ -30,10 +30,18 @@ synapses are milestone 2 (currently handled by per-operation fallback).
    glue, not generated per model.
 4. **Execution shape**: bytecode VM (not tree-walking, not Cranelift JIT).
    Each statement's expression is translated once per `run()` into a flat
-   stack-machine program; a tight Rust loop executes it per element.
-   Expressions/headline functions become bytecode; templates are
-   hand-written pre-compiled Rust/Python. Cranelift was explicitly deferred
-   unless profiling indicts VM dispatch (see benchmark verdict below).
+   stack-machine program. Two execution modes share the bytecode:
+   a scalar per-element interpreter (fallback, and always for the scalar
+   program), and a columnar whole-array mode — each instruction operates on
+   entire columns with kind-specialized loops that LLVM autovectorizes
+   (the extension is built with `-C target-cpu=native`), with array loads
+   fused directly into consuming binary ops/comparisons/calls where
+   possible. Columnar mode is ineligible when evaluating all branches
+   would change semantics (e.g. `rand()` under `and`/`or`/ternary
+   short-circuit evaluation); those programs use the scalar mode.
+   Expressions/functions become bytecode; templates are hand-written
+   pre-compiled Rust/Python. Cranelift was explicitly deferred unless
+   profiling indicts VM dispatch (see benchmark verdict below).
 5. **Loop ownership**: Python's `Network.run` timestep loop dispatches per
    operation (v1). This keeps scheduling semantics identical, lets
    Python-side operations (`run_regularly` abstract code, network
@@ -90,22 +98,30 @@ synapses are milestone 2 (currently handled by per-operation fallback).
 
 |                     | Rust VM | Cython | numpy |
 |---------------------|--------:|-------:|------:|
-| Steady 200 ms seg. (N=10000) | 5.10 s | 0.11 s | 0.23 s |
-| Fresh process, small script  | 2.05 s | 3.78 s | 1.10 s |
+| Steady 200 ms seg. (N=10000) | 0.30 s | 0.11 s | 0.23 s |
+| Steady 20 ms seg. (N=100000) | 0.30 s | 0.10 s | 0.21 s |
+| Fresh process, small script  | 1.08 s | 3.78 s | 1.06 s |
+
+(within the fresh-process runs: wall time inside the script is 0.19 s for
+Rust vs 0.20 s numpy and 2.67 s Cython, of which ~2.6 s is compilation.)
 
 * **Compile-time goal achieved**: zero per-model compilation; fresh-process
   end-to-end beats Cython (which pays ~2.7 s of compilation even for a
   trivial model, ~10 s for typical ones in interactive use).
-* **Steady-state budget missed** on neuron-heavy models: the agreed
-  ≤1.5×-slower-than-Cython bound is not reachable with bytecode dispatch
-  (~45× slower here; ~10 ns/instruction is this design's floor after
-  removing per-call allocations and specializing slot access).
-  Synapse-heavy workloads are memory-bound (gather/scatter), where the VM
+* **Steady-state**: the original scalar bytecode VM measured 5.10 s on the
+  N=10000 row (~45× slower than Cython). The vectorised *columnar* execution
+  mode (whole-array passes with kind-specialized loops, source-slot load
+  fusion, temp-roundtrip fusion, `-C target-cpu=native`) brought this to
+  0.30 s: ~1.3–1.45× slower than numpy steady-state, ~2.7–2.9× slower than
+  Cython on neuron-heavy models, and faster than numpy end-to-end. The
+  original ≤1.5×-vs-Cython bound is still missed on neuron arithmetic;
+  synapse-heavy workloads are memory-bound (gather/scatter), where the
   penalty should be far smaller — milestone 2 must measure this before any
   speed claim on realistic networks.
-* The principled steady-state fix, if needed there, is the deferred
-  Cranelift JIT option (emit machine code in-process from the same
-  bytecode; still zero user-visible compilation step).
+* Remaining steady-state gaps would need whole-expression fusion (single
+  pass per statement) or the deferred Cranelift JIT option (emit machine
+  code in-process from the same bytecode; still zero user-visible
+  compilation step).
 
 ## Build and run
 

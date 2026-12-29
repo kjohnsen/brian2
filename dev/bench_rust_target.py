@@ -82,10 +82,33 @@ def end_to_end(target, tag):
     print(f"{target:7s} end-to-end (fresh process): {wall:7.3f}s  [{out.stdout.strip()}]")
 
 
+def big_benchmark(target):
+    b2.start_scope()
+    b2.prefs.codegen.target = target
+    G = b2.NeuronGroup(
+        100000,
+        "dv/dt = (-v + 2.0)/(10*ms) : 1",
+        threshold="v>1.5",
+        reset="v=0",
+        refractory=5 * ms,
+        method="euler",
+    )
+    G.v = np.linspace(0, 2, 100000)
+    M = b2.SpikeMonitor(G)
+    net = b2.Network(G, M)
+    net.run(20 * ms)  # warm/compile
+    t0 = time.perf_counter()
+    net.run(20 * ms)
+    print(f"{target:7s} steady 20ms N=100000: {time.perf_counter()-t0:7.3f}s spikes={len(M.i)}")
+
+
 if __name__ == "__main__":
     print(f"steady-state benchmark: N={N_NEURONS}, segments of {SEGMENT} x {N_SEGMENTS}")
     for target in ["rust", "cython", "numpy"]:
         steady_benchmark(target)
+    print("\nlarge-N steady-state:")
+    for target in ["rust", "cython", "numpy"]:
+        big_benchmark(target)
     print("\nend-to-end fresh-process (unique threshold forces Cython recompile):")
     # Same threshold for every target, but unique to this invocation so the
     # Cython target cannot hit its on-disk compile cache.

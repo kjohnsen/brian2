@@ -19,6 +19,7 @@ executed by the numpy target instead (per operation, results unchanged).
 
 import ast
 import numbers
+import re
 
 import numpy as np
 
@@ -209,9 +210,10 @@ def _const_tagged(value):
 
 
 class _BuiltProgram:
-    def __init__(self, scalar_prog, vector_prog, slots, slot_by_name):
+    def __init__(self, scalar_prog, vector_prog, slots, slot_by_name, columnar_prog=None):
         self.scalar_prog = scalar_prog
         self.vector_prog = vector_prog
+        self.columnar_prog = columnar_prog
         self.slots = slots
         self.slot_by_name = slot_by_name
 
@@ -310,8 +312,18 @@ class _Builder:
             self.slots[slot_id][4] = self._ensure_slot(idx_name)
         return [tuple(s) for s in self.slots]
 
+    def _fusable_load(self, node):
+        """Slot id if `node` is a plain array-variable load we can fuse into
+        a consuming instruction (columnar mode only), else None."""
+        if not isinstance(node, ast.Name):
+            return None
+        if node.id == "i" and node.id not in self.slot_by_name:
+            return None
+        slot_id = self._read_slot(node.id, scalar_mode=False)
+        return slot_id if self._slot_kind(slot_id) == "array" else None
+
     # -- expression compilation -------------------------------------------
-    def compile_expr(self, node, out, scalar_mode):
+    def compile_expr(self, node, out, scalar_mode, columnar=False, conditional=False):
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 out.append(["const", "b", node.value])
@@ -329,78 +341,150 @@ class _Builder:
             else:
                 out.append(["load", self._read_slot(node.id, scalar_mode)])
         elif isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
-            self.compile_expr(node.left, out, scalar_mode)
-            self.compile_expr(node.right, out, scalar_mode)
-            out.append([_BINOPS[type(node.op)]])
+            fused = None
+            if columnar and not scalar_mode:
+                fused = self._fusable_load(node.left)
+                if fused is not None:
+                    self.compile_expr(node.right, out, scalar_mode, columnar, conditional)
+                    out.append(["binop_slot_l", _BINOPS[type(node.op)], fused])
+                else:
+                    fused = self._fusable_load(node.right)
+                    if fused is not None:
+                        self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
+                        out.append(["binop_slot_r", _BINOPS[type(node.op)], fused])
+            if fused is None:
+                self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
+                self.compile_expr(node.right, out, scalar_mode, columnar, conditional)
+                out.append([_BINOPS[type(node.op)]])
         elif isinstance(node, ast.UnaryOp):
-            self.compile_expr(node.operand, out, scalar_mode)
-            if isinstance(node.op, ast.USub):
-                out.append(["neg"])
-            elif isinstance(node.op, ast.Not):
-                out.append(["not"])
-            elif not isinstance(node.op, ast.UAdd):
-                raise _Unsupported(f"unsupported unary op {type(node.op)}")
+            fused = None
+            if columnar and not scalar_mode and isinstance(node.op, (ast.USub, ast.Not)):
+                fused = self._fusable_load(node.operand)
+                if fused is not None:
+                    out.append(["neg_slot" if isinstance(node.op, ast.USub) else "not_slot", fused])
+            if fused is None:
+                self.compile_expr(node.operand, out, scalar_mode, columnar, conditional)
+                if isinstance(node.op, ast.USub):
+                    out.append(["neg"])
+                elif isinstance(node.op, ast.Not):
+                    out.append(["not"])
+                elif not isinstance(node.op, ast.UAdd):
+                    raise _Unsupported(f"unsupported unary op {type(node.op)}")
         elif isinstance(node, ast.BoolOp):
-            jump = "jif" if isinstance(node.op, ast.And) else "jit"
-            patches = []
-            for value in node.values[:-1]:
-                self.compile_expr(value, out, scalar_mode)
-                out.append(["dup"])
-                patch = [jump, None]
-                out.append(patch)
-                patches.append(patch)
-                out.append(["pop"])
-            self.compile_expr(node.values[-1], out, scalar_mode)
-            for patch in patches:
-                patch[1] = len(out)
+            if columnar:
+                # Columnar mode evaluates all operands (no short-circuit);
+                # operands after the first are conditional contexts, where
+                # rand()/randn() would draw in a different order.
+                opname = "band" if isinstance(node.op, ast.And) else "bor"
+                for i, value in enumerate(node.values):
+                    self.compile_expr(
+                        value, out, scalar_mode, columnar, conditional or i > 0
+                    )
+                    if i > 0:
+                        out.append([opname])
+            else:
+                jump = "jif" if isinstance(node.op, ast.And) else "jit"
+                patches = []
+                for value in node.values[:-1]:
+                    self.compile_expr(value, out, scalar_mode)
+                    out.append(["dup"])
+                    patch = [jump, None]
+                    out.append(patch)
+                    patches.append(patch)
+                    out.append(["pop"])
+                self.compile_expr(node.values[-1], out, scalar_mode)
+                for patch in patches:
+                    patch[1] = len(out)
         elif isinstance(node, ast.Compare):
             if any(type(op) not in _CMPOPS for op in node.ops):
                 raise _Unsupported("unsupported comparison")
+            if columnar and not scalar_mode and len(node.ops) == 1:
+                # Single comparison: fuse a bare array load on either side.
+                cmpname = _CMPOPS[type(node.ops[0])]
+                fused = self._fusable_load(node.left)
+                if fused is not None:
+                    self.compile_expr(
+                        node.comparators[0], out, scalar_mode, columnar, conditional
+                    )
+                    out.append(["cmp_slot_l", cmpname, fused])
+                else:
+                    fused = self._fusable_load(node.comparators[0])
+                    if fused is not None:
+                        self.compile_expr(
+                            node.left, out, scalar_mode, columnar, conditional
+                        )
+                        out.append(["cmp_slot_r", cmpname, fused])
+                if fused is not None:
+                    return
             t_prev = self._temp_slot()
             t_next = self._temp_slot()
-            self.compile_expr(node.left, out, scalar_mode)
+            self.compile_expr(node.left, out, scalar_mode, columnar, conditional)
             out.append(["store", t_prev, None])
-            fail_patches = []
-            for op, comparator in zip(node.ops, node.comparators):
-                self.compile_expr(comparator, out, scalar_mode)
-                out.append(["store", t_next, None])
-                out.append(["load", t_prev])
-                out.append(["load", t_next])
-                out.append(["cmp", _CMPOPS[type(op)]])
-                out.append(["dup"])
-                patch = ["jif", None]
-                out.append(patch)
-                fail_patches.append(patch)
+            if columnar:
+                for idx, (op, comparator) in enumerate(
+                    zip(node.ops, node.comparators)
+                ):
+                    self.compile_expr(
+                        comparator, out, scalar_mode, columnar, conditional or idx > 0
+                    )
+                    out.append(["store", t_next, None])
+                    out.append(["load", t_prev])
+                    out.append(["load", t_next])
+                    out.append(["cmp", _CMPOPS[type(op)]])
+                    if idx > 0:
+                        out.append(["band"])
+                    out.append(["load", t_next])
+                    out.append(["store", t_prev, None])
+            else:
+                fail_patches = []
+                for op, comparator in zip(node.ops, node.comparators):
+                    self.compile_expr(comparator, out, scalar_mode)
+                    out.append(["store", t_next, None])
+                    out.append(["load", t_prev])
+                    out.append(["load", t_next])
+                    out.append(["cmp", _CMPOPS[type(op)]])
+                    out.append(["dup"])
+                    patch = ["jif", None]
+                    out.append(patch)
+                    fail_patches.append(patch)
+                    out.append(["pop"])
+                    out.append(["load", t_next])
+                    out.append(["store", t_prev, None])
+                out.append(["const", "b", True])
+                done = ["jump", None]
+                out.append(done)
+                for patch in fail_patches:
+                    patch[1] = len(out)
                 out.append(["pop"])
-                out.append(["load", t_next])
-                out.append(["store", t_prev, None])
-            out.append(["const", "b", True])
-            done = ["jump", None]
-            out.append(done)
-            for patch in fail_patches:
-                patch[1] = len(out)
-            out.append(["pop"])
-            out.append(["const", "b", False])
-            done[1] = len(out)
+                out.append(["const", "b", False])
+                done[1] = len(out)
         elif isinstance(node, ast.IfExp):
-            self.compile_expr(node.test, out, scalar_mode)
-            else_patch = ["jif", None]
-            out.append(else_patch)
-            self.compile_expr(node.body, out, scalar_mode)
-            end_patch = ["jump", None]
-            out.append(end_patch)
-            else_patch[1] = len(out)
-            self.compile_expr(node.orelse, out, scalar_mode)
-            end_patch[1] = len(out)
+            if columnar:
+                self.compile_expr(node.test, out, scalar_mode, columnar, conditional)
+                self.compile_expr(node.body, out, scalar_mode, columnar, True)
+                self.compile_expr(node.orelse, out, scalar_mode, columnar, True)
+                out.append(["select"])
+            else:
+                self.compile_expr(node.test, out, scalar_mode)
+                else_patch = ["jif", None]
+                out.append(else_patch)
+                self.compile_expr(node.body, out, scalar_mode)
+                end_patch = ["jump", None]
+                out.append(end_patch)
+                else_patch[1] = len(out)
+                self.compile_expr(node.orelse, out, scalar_mode)
+                end_patch[1] = len(out)
         elif isinstance(node, ast.Call):
-            self._compile_call(node, out, scalar_mode)
+            self._compile_call(node, out, scalar_mode, columnar, conditional)
         else:
             raise _Unsupported(f"unsupported expression node {type(node).__name__}")
 
-    def _compile_call(self, node, out, scalar_mode):
+    def _compile_call(self, node, out, scalar_mode, columnar=False, conditional=False):
         if not isinstance(node.func, ast.Name) or node.keywords:
             raise _Unsupported("unsupported call")
         name = node.func.id
+        if columnar and conditional and name in ("rand", "randn"):
+            raise _Unsupported("rand() under conditional evaluation in columnar mode")
         var = self.variables.get(name)
         expected = None
         if name in _MATH1 or name in ("int", "ceil", "floor"):
@@ -416,17 +500,69 @@ class _Builder:
             if len(node.args) != expected:
                 raise _Unsupported("TimedArray called with wrong number of arguments")
             for arg in node.args:
-                self.compile_expr(arg, out, scalar_mode)
+                self.compile_expr(arg, out, scalar_mode, columnar, conditional)
             out.append(["call_ta", self._timedarray_slot(name, var), expected])
             return
         if expected is None or len(node.args) != expected:
             raise _Unsupported(f"unsupported function {name}")
+        if columnar and not scalar_mode and expected == 1:
+            fused = self._fusable_load(node.args[0])
+            if fused is not None:
+                out.append(["call1_slot", _FUNC_IDS[name], fused])
+                return
         for arg in node.args:
-            self.compile_expr(arg, out, scalar_mode)
+            self.compile_expr(arg, out, scalar_mode, columnar, conditional)
         out.append(["call", _FUNC_IDS[name], expected])
 
+    def _fuse_temp_roundtrip(self, statements):
+        """Fuse ``_tmp := expr; var = _tmp`` into ``var = expr``.
+
+        Integrator expansions (Euler/RK) constantly produce this pattern;
+        fusing it saves a temp store+load (a full column copy in columnar
+        mode). Only fires when the temp is not referenced again afterwards
+        and is not a template-materialized temp (``_cond``/``_to_record_*``,
+        which Python-side template glue reads).
+        """
+        from brian2.codegen.statements import Statement
+
+        out = []
+        i = 0
+        while i < len(statements):
+            fused = None
+            if i + 1 < len(statements):
+                cur, nxt = statements[i], statements[i + 1]
+                tname = cur.var
+                if (
+                    cur.op == ":="
+                    and nxt.op == "="
+                    and nxt.var != tname
+                    and str(nxt.expr).strip() == tname
+                    and not tname.startswith("_to_record_")
+                    and tname != "_cond"
+                    and not any(
+                        re.search(rf"\b{re.escape(tname)}\b", str(s.expr))
+                        for s in statements[i + 2 :]
+                    )
+                ):
+                    fused = Statement(
+                        var=nxt.var,
+                        op="=",
+                        expr=cur.expr,
+                        comment=nxt.comment,
+                        dtype=nxt.dtype,
+                        scalar=nxt.scalar,
+                    )
+            if fused is not None:
+                out.append(fused)
+                i += 2
+            else:
+                out.append(statements[i])
+                i += 1
+        return out
+
     # -- statement compilation ---------------------------------------------
-    def compile_statements(self, statements, scalar_mode):
+    def compile_statements(self, statements, scalar_mode, columnar=False):
+        statements = self._fuse_temp_roundtrip(statements)
         out = []
         for stmt in statements:
             code = str(stmt.expr)
@@ -434,7 +570,7 @@ class _Builder:
                 tree = ast.parse(code.strip(), mode="eval")
             except SyntaxError as ex:
                 raise _Unsupported(f"unparseable expression {code!r}") from ex
-            self.compile_expr(tree.body, out, scalar_mode)
+            self.compile_expr(tree.body, out, scalar_mode, columnar)
             cond_name = self.conditional_write.get(stmt.var)
             if cond_name is not None and scalar_mode:
                 raise _Unsupported("conditional write in scalar statement")
@@ -444,10 +580,19 @@ class _Builder:
                 else None
             )
             slot_id = self._write_slot(stmt.var, scalar_mode)
+            if columnar and not scalar_mode and self._slot_kind(slot_id) == "scalar_array":
+                raise _Unsupported("vector store to scalar variable in columnar mode")
             if stmt.op in (":=", "="):
                 out.append(["store", slot_id, cond_slot])
             elif stmt.op in ("+=", "-=", "*=", "/=", "**=", "%="):
-                out.append(["store_op", slot_id, stmt.op[:-1], cond_slot])
+                if columnar:
+                    opname = {"+": "add", "-": "sub", "*": "mul", "/": "div",
+                              "**": "pow", "%": "mod"}[stmt.op[:-1]]
+                    out.append(["load", slot_id])
+                    out.append([opname])
+                    out.append(["store", slot_id, cond_slot])
+                else:
+                    out.append(["store_op", slot_id, stmt.op[:-1], cond_slot])
             else:
                 raise _Unsupported(f"unsupported statement op {stmt.op}")
         return [tuple(instr) for instr in out]
@@ -466,8 +611,16 @@ def _build_program(captured, variables, variable_indices, owner, device):
     builder = _Builder(variables, variable_indices, conditional_write, owner, device)
     scalar_prog = builder.compile_statements(scalar_code.get(None) or [], True)
     vector_prog = builder.compile_statements(vector_code.get(None) or [], False)
+    try:
+        columnar_prog = builder.compile_statements(
+            vector_code.get(None) or [], False, columnar=True
+        )
+    except _Unsupported:
+        columnar_prog = None
     slots = builder.finalize_slots()
-    return _BuiltProgram(scalar_prog, vector_prog, slots, dict(builder.slot_by_name))
+    return _BuiltProgram(
+        scalar_prog, vector_prog, slots, dict(builder.slot_by_name), columnar_prog
+    )
 
 
 def _load_extension():
@@ -574,6 +727,7 @@ class RustCodeObject(CodeObject):
         self._program = ext.compile_program(
             built.scalar_prog,
             built.vector_prog,
+            built.columnar_prog,
             built.slots,
             device.rand_buffer,
             device.rand_buffer_index,

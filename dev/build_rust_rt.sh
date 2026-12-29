@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.."
 PY=.venv/bin/python
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
-"$PY" -m maturin build --manifest-path rust/Cargo.toml \
+# target-cpu=native enables SIMD autovectorization of the columnar loops;
+# the resulting .so is specific to this machine (by design for a local build).
+RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" \
+    "$PY" -m maturin build --manifest-path rust/Cargo.toml \
     --interpreter "$PY" --release --out "$TMPD/dist"
 "$PY" - "$TMPD" <<'EOF'
 import glob, os, shutil, sys, zipfile
