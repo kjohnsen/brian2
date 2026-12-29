@@ -751,3 +751,27 @@ Revised order: (1) temp-register persistence in AVX emitter
 (2) multi-step Rust loop runner (burst steps between Python
 breakpoints; synapses/COBA dispatch), (3) parallel direct
 emission polish.
+
+## Three optimizations tried and measured (2026-12-29)
+
+1. **AVX temp-register persistence**: NEUTRAL on canonical
+   (0.473 vs 0.475s), COBA (identical), HH (n/a, exp declines
+   AVX). Phase-2 store-skipping also neutral, reverted. Phase 1
+   kept with legacy-retry guard (kill switch
+   BRIAN_RUST_NO_TEMPPERSIST=1).
+2. **Multi-step burst runner**: synapses 0.163 -> 0.135s,
+   COBA 0.324 -> 0.291s (both now beat Cython), canonical/HH
+   neutral. Soundness requires Rust to publish clock
+   timestep/t arrays per burst step (Brian2 loop is
+   value-driven); gated to single-clock networks, stops before
+   breakpoint ticks and at Clock._i_end. Kill switch
+   BRIAN_RUST_NO_BURST=1.
+3. **Parallel direct emission**: neutral at 1M (0.228 vs 0.226s),
+   -14.5% at 5M (0.950 vs 1.111s). Kept.
+
+Known intentional soak delta: test_semantics_floor_division
+asserts zero log output; the rust target now warns (once per
+template) when falling back to NumPy for unsupported `//`,
+tripping catch_logs under the rust-forced soak. Passes under
+default target; warning kept deliberately (silent fallback is
+worse).
