@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef _BRIAN_CPPYY_FLUSH_BUFFER
+#define _BRIAN_CPPYY_FLUSH_BUFFER
 const int _buffer_size = 1024;
 
 inline void _flush_buffer(int32_t* buf, DynamicArray1D<int32_t>* dynarr, int buf_len) {
@@ -16,6 +18,7 @@ inline void _flush_buffer(int32_t* buf, DynamicArray1D<int32_t>* dynarr, int buf
     dynarr->resize(_curlen + buf_len);
     memcpy(dynarr->get_data_ptr() + _curlen, buf, buf_len * sizeof(int32_t));
 }
+#endif // _BRIAN_CPPYY_FLUSH_BUFFER
 {% endblock %}
 
 {% block maincode %}
