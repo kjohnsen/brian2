@@ -1339,7 +1339,9 @@ class RustCodeObject(CodeObject):
         session = _session_for(self)
         if session is not None and session.active:
             tick = int(session.timestep_arr[0])
-            if tick == session.last_tick:
+            if tick <= session.last_tick:
+                # Already executed (this tick by the leader, or a
+                # future tick inside a multi-step burst).
                 return None
             if (self is session.leader or self == session.leader) and tick == session.last_tick + 1:
                 fires = _breakpoint_fires(session, tick)
@@ -1347,12 +1349,23 @@ class RustCodeObject(CodeObject):
                     # A Python breakpoint may run later this tick and
                     # read monitor arrays: publish rows through tick-1.
                     _flush_all_sessions(session)
-                session.rust.run_step(tick)
-                session.last_tick = tick
-                if fires:
+                    session.rust.run_step(tick)
+                    session.last_tick = tick
                     # Also publish this tick's rows for breakpoints
                     # scheduled after this segment.
                     _flush_all_sessions(session)
+                else:
+                    # Burst: execute consecutive steps inside Rust
+                    # until the next breakpoint tick (exclusive).
+                    # Brian2's loop still visits every tick; those
+                    # calls no-op via tick <= last_tick above.
+                    n = _burst_len(session, tick)
+                    if n > 1:
+                        done = int(session.rust.run_steps(tick, n))
+                        session.last_tick = tick + done - 1
+                    else:
+                        session.rust.run_step(tick)
+                        session.last_tick = tick
                 return None
             # Schedule assumption violated (gap or non-leader first):
             # flush buffered monitor rows, then use per-op dispatch
@@ -1491,6 +1504,13 @@ class _SpanSession:
         self.periods = []
         self.all_sessions = [self]
         self._codeobjs = []  # all participant code objects (builder-filled)
+        # Multi-step bursts are only sound when no participant reads
+        # clock time: Brian2's Python loop owns the t/timestep
+        # variables and would not advance them inside a burst.
+        self.burst_ok = False
+        # Last tick (exclusive) of the current run segment, from
+        # Clock._i_end at build time; bursts must not cross it.
+        self.end_tick = None
 
 
 # Sessions are rebuilt at every run segment; the generation stamps
@@ -1531,6 +1551,30 @@ def _breakpoint_fires(session, tick):
         if r == 0 or r == p - 1:
             return True
     return False
+
+
+def _burst_len(session, tick):
+    """Steps the leader may burst from `tick` (inclusive) without
+    crossing a breakpoint firing tick. Firing ticks flush monitor
+    buffers around their step, so bursts stop before them."""
+    if os.environ.get("BRIAN_RUST_NO_BURST") or not session.burst_ok:
+        return 1
+    periods = session.periods or []
+    if any(p is None for p in periods):
+        return 1
+    if not periods:
+        n = 4096
+    else:
+        t0 = tick + 1
+        nxt = None
+        for p in periods:
+            r = t0 % p
+            cand = t0 + min((p - r) % p, ((p - 1) - r) % p)
+            nxt = cand if nxt is None else min(nxt, cand)
+        n = max(1, nxt - tick)
+    if session.end_tick is not None:
+        n = min(n, max(1, session.end_tick - tick))
+    return n
 
 
 def _flush_all_sessions(session):
@@ -1791,10 +1835,21 @@ def _build_span_sessions(network):
         if leader is None:
             continue
         rust_session = ext.SpanSession(specs, float(main_clock.dt_))
+        # Publish the clock arrays so burst steps observe correct
+        # t/timestep values (Brian2's loop is value-driven, so
+        # Rust-set values compose with its advance() calls).
+        t_arr = np.asarray(get_device().get_value(main_clock.variables["t"]))
+        rust_session.set_clock_arrays(timestep_arr, t_arr)
         session = _SpanSession(
             rust_session, leader, timestep_arr, statemonitors, spikemonitors
         )
         session._codeobjs = codeobjs
+        # Bursts are only sound for single-clock networks: the
+        # Python loop owns multi-clock advancement, and a burst
+        # collapses many loop iterations into one. (Clock-time
+        # reads are handled by set_clock_arrays per step.)
+        session.burst_ok = len(getattr(network, "_clocks", set())) == 1
+        session.end_tick = getattr(main_clock, "_i_end", None)
         sessions.append(session)
     for session in sessions:
         session.periods = periods

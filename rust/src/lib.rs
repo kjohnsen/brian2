@@ -2596,6 +2596,13 @@ fn values_to_array(py: Python<'_>, vals: &[Value], dtype: DType) -> Py<PyAny> {
 struct SpanSession {
     participants: Vec<SpanParticipant>,
     dt: f64,
+    // Clock arrays (timestep, t) updated to the current tick at
+    // every step start, so participant programs reading clock time
+    // (equations using `t`, the spikemonitor template, spikequeue
+    // delivery times) stay correct inside multi-step bursts where
+    // Brian2's Python loop is suspended. Null when unset.
+    clock_ts: Option<(*mut u8, DType)>,
+    clock_t: Option<(*mut u8, DType)>,
 }
 
 #[pymethods]
@@ -2701,11 +2708,34 @@ impl SpanSession {
                 pathway,
             });
         }
-        Ok(SpanSession { participants, dt })
+        Ok(SpanSession {
+            participants,
+            dt,
+            clock_ts: None,
+            clock_t: None,
+        })
     }
 
-    fn run_step(&mut self, py: Python<'_>, tick: i64) -> PyResult<()> {
+    fn set_clock_arrays(
+        &mut self,
+        timestep_arr: &Bound<'_, PyAny>,
+        t_arr: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (p, d, _) = array_ptr(timestep_arr)?;
+        self.clock_ts = Some((p, d));
+        let (p, d, _) = array_ptr(t_arr)?;
+        self.clock_t = Some((p, d));
+        Ok(())
+    }
+
+    fn step(&mut self, py: Python<'_>, tick: i64) -> PyResult<()> {
         let t = tick as f64 * self.dt;
+        if let Some((p, d)) = self.clock_ts {
+            write_value(p, d, 0, Value::I(tick));
+        }
+        if let Some((p, d)) = self.clock_t {
+            write_value(p, d, 0, Value::F(t));
+        }
         for p in &mut self.participants {
             match p.template {
                 SpanTemplate::StateUpdate => {
@@ -2872,6 +2902,29 @@ impl SpanSession {
             }
         }
         Ok(())
+    }
+
+    fn run_step(&mut self, py: Python<'_>, tick: i64) -> PyResult<()> {
+        self.step(py, tick)
+    }
+
+    /// Execute `n` consecutive steps starting at `start_tick` inside
+    /// Rust (multi-step burst between Python breakpoints). Returns
+    /// the number of steps completed. Callers must not burst across
+    /// a tick where Python must observe state (breakpoints flush
+    /// before/after such ticks in the Python leader logic).
+    fn run_steps(
+        &mut self,
+        py: Python<'_>,
+        start_tick: i64,
+        n: i64,
+    ) -> PyResult<i64> {
+        let mut done = 0i64;
+        while done < n {
+            self.step(py, start_tick + done)?;
+            done += 1;
+        }
+        Ok(done)
     }
 
     fn take_statemonitors(
