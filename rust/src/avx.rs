@@ -1841,11 +1841,14 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
         // below must save the CALLER's rbx/r12/r13/rsi, so no
         // callee-saved register may be assigned before them.
         cv(e.asm.mov(r11, rcx))?; // len
-        cv(e.asm.mov(rax, rsp + 40))?; // ftemps -> rax (staged)
-        cv(e.asm.mov(rcx, rsp + 48))?; // itemps -> rcx (staged)
-        cv(e.asm.mov(r9, rsp + 64))?; // pos_offset
+        cv(e.asm.mov(rax, r8))?; // ftemps (param 3) -> rax (staged)
+        cv(e.asm.mov(rcx, r9))?; // itemps (param 4) -> rcx (staged)
+        cv(e.asm.mov(r9, rsp + 64))?; // pos_offset (param 8)
         // Frame + save callee-saved vector regs xmm6..xmm15.
-        cv(e.asm.sub(rsp, 672))?;
+        // 680 keeps rsp 16B-aligned at the body (entry rsp is 8 mod 16;
+        // 680 + 4 pushes are both 0 mod 16 after this), as Win64
+        // requires before outgoing calls (e.g. libm exp).
+        cv(e.asm.sub(rsp, 680))?;
         for k in 0..10usize {
             let off = (k * 64) as i64;
             if e.avx512 {
@@ -1936,7 +1939,7 @@ fn compile_inner(e: &mut Emit, stmts: &[IrStmt]) -> Result<(), String> {
                 cv(e.asm.vmovups(yr(6 + k), rsp + off))?;
             }
         }
-        cv(e.asm.add(rsp, 672))?;
+        cv(e.asm.add(rsp, 680))?;
     }
     cv(e.asm.ret())
 }
