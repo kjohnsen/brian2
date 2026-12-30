@@ -1,8 +1,9 @@
 name: Rust target wheel + tests
 
-# Builds the brian2-rustrt abi3 wheel (packaging/brian2-rustrt) and runs the
-# Rust-target parity tests against the installed wheel on Windows and Linux.
-# The wheel is uploaded as a workflow artifact (no compiler needed by users).
+# Builds the brian2-rustrt abi3 wheel (packaging/brian2-rustrt), stages the
+# extension into the (editable) Brian2 tree, and runs the Rust-target parity
+# tests. The wheel is uploaded as a workflow artifact (no compiler needed by
+# users). Runs on Windows and Linux.
 
 on:
   push:
@@ -41,26 +42,29 @@ jobs:
           toolchain: "1.93.1"
       - name: Install maturin and pytest
         run: python -m pip install -U pip maturin pytest
-      - name: Install Brian2 from this checkout
+      - name: Install Brian2 (editable) from this checkout
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: "2.11.0.dev0"
-        run: python -m pip install .
+        run: python -m pip install -e .
       - name: Build brian2-rustrt wheel
         working-directory: packaging/brian2-rustrt
         run: python -m maturin build --release --interpreter python --out ../../dist
-      - name: Install wheel
+      - name: Stage extension from wheel into source tree
         shell: bash
-        run: python -m pip install dist/*.whl
-      # Run from outside the checkout so `import brian2` resolves to the
-      # installed package, not the (unbuilt) source tree.
+        run: |
+          python - <<'PYEOF'
+          import glob, zipfile
+          whl = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              for n in zf.namelist():
+                  if n.startswith("brian2/_rustrt"):
+                      zf.extract(n, ".")
+                      print("extracted", n)
+          PYEOF
       - name: Verify extension import
-        shell: bash
-        working-directory: ..
         run: python -c "import brian2._rustrt as r; print(r.__file__)"
       - name: Run Rust target tests
-        shell: bash
-        working-directory: ..
-        run: python -m pytest --pyargs brian2.tests.test_rust_target -q
+        run: python -m pytest brian2/tests/test_rust_target.py -q
       - uses: actions/upload-artifact@v4
         if: always()
         with:
