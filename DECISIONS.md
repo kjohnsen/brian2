@@ -1,6 +1,6 @@
 # Rust runtime target for Brian2 — design decisions
 
-This branch (`rust-vm-target`, off upstream `master`) adds a runtime code
+This branch (`rust-jit-target`, off upstream `master`) adds a runtime code
 generation target named `"rust"`: a pre-compiled Rust engine for Brian2
 operations. Simulations with this target compile **no model code**
 — no Cython layer, no standalone project, no `cargo` build per model. The
@@ -23,7 +23,7 @@ IEEE Cython; parallelism and FMA contraction are opt-in.
    radical form: a pre-compiled Rust engine that interprets the network
    definition, so the Brian2 program itself is never compiled.
 2. **Base**: upstream `master` (`brian-team/brian2`), branch
-   `rust-vm-target`. The unmerged `cppyy` work (PR #1674 closed, #1769 open)
+   `rust-jit-target`. The unmerged `cppyy` work (PR #1674 closed, #1769 open)
    served as reference design only — it JIT-compiles generated C++ in memory
    for runtime mode, which is the architectural template; Rust has no
    Cling equivalent, hence the interpreter design instead of codegen.
@@ -130,7 +130,7 @@ Rust vs 0.20 s numpy and 2.67 s Cython, of which ~2.6 s is compilation.)
   milestone 2 must measure this before any speed claim on realistic
   networks.
 
-## Milestone: in-process Cranelift JIT (branch `rust-vm-target`)
+## Milestone: in-process Cranelift JIT (branch `rust-jit-target`)
 
 The scalar/vector bytecode is now also translated, in-process at
 `compile_program` time, to native code with Cranelift 0.130 (no files, no
