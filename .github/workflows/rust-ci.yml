@@ -60,7 +60,7 @@ jobs:
       - name: Run Rust target tests
         shell: bash
         working-directory: ..
-        run: python -m pytest "$GITHUB_WORKSPACE/brian2/tests/test_rust_target.py" --import-mode=importlib -q
+        run: python -m pytest --pyargs brian2.tests.test_rust_target -q
       - uses: actions/upload-artifact@v4
         if: always()
         with:
