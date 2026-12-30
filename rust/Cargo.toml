@@ -2,7 +2,7 @@
 name = "brian2-rustrt"
 version = "0.1.0"
 edition = "2021"
-description = "Bytecode VM interpreter for Brian2 operations (brian2._rustrt)"
+description = "JIT runtime extension for Brian2 operations (brian2._rustrt)"
 license = "CECILL-2.1"
 
 [lib]
@@ -10,7 +10,7 @@ name = "_rustrt"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["extension-module"] }
+pyo3 = { version = "0.27", features = ["extension-module", "abi3", "abi3-py310"] }
 numpy = "0.27"
 cranelift = { version = "=0.130.2", package = "cranelift-codegen" }
 cranelift-frontend = "=0.130.2"

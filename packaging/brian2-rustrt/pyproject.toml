@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "brian2-rustrt"
+version = "0.1.0"
+description = "Precompiled Rust JIT runtime extension for Brian 2 (provides brian2._rustrt)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "CECILL-2.1" }
+authors = [{ name = "Brian 2 contributors" }]
+keywords = ["spiking neural networks", "simulation", "brian2", "rust"]
+
+[tool.maturin]
+manifest-path = "../../rust/Cargo.toml"
+module-name = "brian2._rustrt"
+bindings = "pyo3"
+# Namespace-package layout: python/brian2/ intentionally has no
+# __init__.py, so the wheel installs only brian2/_rustrt.<abi>.so next to
+# Brian 2's own files (same site-packages/brian2/ directory) without
+# shadowing Brian 2's __init__.py.
+python-source = "python"
