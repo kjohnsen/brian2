@@ -41,15 +41,32 @@ jobs:
           SETUPTOOLS_SCM_PRETEND_VERSION: "2.11.0.dev0"
         run: python -m pip install .
       - name: Build brian2-rustrt wheel
+        if: runner.os != 'Windows'
         working-directory: packaging/brian2-rustrt
+        run: python -m maturin build --release --interpreter python --out ../../dist
+      # rustc ICEs on windows-msvc compiling the `numpy` crate with the
+      # release profile's LTO + codegen-units=1 (mir/block.rs
+      # "place local already assigned to"); build without LTO there.
+      - name: Build brian2-rustrt wheel (Windows, no LTO)
+        if: runner.os == 'Windows'
+        working-directory: packaging/brian2-rustrt
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: python -m maturin build --release --interpreter python --out ../../dist
       - name: Install wheel
         shell: bash
         run: python -m pip install dist/*.whl
+      # Run from outside the checkout so `import brian2` resolves to the
+      # installed package, not the (unbuilt) source tree.
       - name: Verify extension import
+        shell: bash
+        working-directory: ..
         run: python -c "import brian2._rustrt as r; print(r.__file__)"
       - name: Run Rust target tests
-        run: python -m pytest brian2/tests/test_rust_target.py -q
+        shell: bash
+        working-directory: ..
+        run: python -m pytest "$GITHUB_WORKSPACE/brian2/tests/test_rust_target.py" --import-mode=importlib -q
       - uses: actions/upload-artifact@v4
         if: always()
         with:
