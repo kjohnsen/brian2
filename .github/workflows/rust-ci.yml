@@ -26,6 +26,10 @@ jobs:
       CC: gcc
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history + tags: Brian2's setuptools_scm version
+          # inference fails on shallow checkouts (InvalidVersion 'unknown').
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -33,6 +37,8 @@ jobs:
       - name: Install maturin
         run: python -m pip install -U pip maturin
       - name: Install Brian2 from this checkout
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: "2.11.0.dev0"
         run: python -m pip install .
       - name: Build brian2-rustrt wheel
         working-directory: packaging/brian2-rustrt
